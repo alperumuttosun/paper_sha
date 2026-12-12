@@ -1,0 +1,1783 @@
+# =====================================================================
+# Health accounts analysis: decomposition of payer shares by function
+# Data: Eurostat tables hlth_sha11_hchf and hlth_sha11_hf (folder data/)
+# Set proj to the folder that contains data/. Excel outputs are written
+# to output/, figures to figures/ (PNG, TIFF and PDF at 1200 dpi).
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# Step 01  Setup, Eurostat data and coverage audit (Fig. OR1.1, Online Resource 1)
+# ---------------------------------------------------------------------
+options(encoding = "UTF-8", stringsAsFactors = FALSE, timeout = 1800)
+invisible(try(Sys.setlocale("LC_CTYPE", "en_US.UTF-8"), silent = TRUE))
+
+pk <- c("eurostat", "data.table", "openxlsx", "ggplot2")
+for (p in pk) if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+suppressPackageStartupMessages({
+  library(data.table); library(openxlsx); library(ggplot2)
+})
+
+proj     <- "."
+data_dir <- file.path(proj, "data")
+out_dir  <- file.path(proj, "output")
+fig_dir  <- file.path(proj, "figures")
+for (d in c(proj, data_dir, out_dir, fig_dir)) dir.create(d, showWarnings = FALSE, recursive = TRUE)
+
+fix_utf8 <- function(dt) {
+  for (v in names(dt)) if (is.character(dt[[v]]) || is.factor(dt[[v]]))
+    set(dt, j = v, value = iconv(enc2utf8(as.character(dt[[v]])), "UTF-8", "UTF-8", sub = ""))
+  dt
+}
+
+std_cols <- function(dt) {
+  dt <- as.data.table(dt)
+  setnames(dt, tolower(names(dt)))
+  if ("time_period" %in% names(dt)) setnames(dt, "time_period", "time")
+  if ("obs_value"   %in% names(dt)) setnames(dt, "obs_value", "values")
+  if ("obs_flag"    %in% names(dt)) setnames(dt, "obs_flag", "flags")
+  if (!"flags" %in% names(dt)) dt[, flags := NA_character_]
+  if (!"way"   %in% names(dt)) dt[, way := NA_character_]
+  dt <- fix_utf8(dt)
+  dt[, time   := as.integer(substr(as.character(time), 1, 4))]
+  dt[, values := suppressWarnings(as.numeric(values))]
+  dt[, flags  := as.character(flags)]
+  dt[flags == "", flags := NA_character_]
+  dt
+}
+
+get_sha <- function(code) {
+  raw_csv <- file.path(data_dir, paste0(code, ".csv"))
+  if (file.exists(raw_csv)) {
+    message("Reading saved file: ", basename(raw_csv))
+    return(std_cols(fread(raw_csv, encoding = "UTF-8")))
+  }
+  dt <- tryCatch({
+    x <- eurostat::get_eurostat(code, time_format = "num", keepFlags = TRUE, cache = FALSE)
+    if (nrow(x) == 0) stop("empty table")
+    x <- as.data.table(x); x[, way := "A_eurostat_package"]; x
+  }, error = function(e) { message("Option A failed for ", code, ": ", conditionMessage(e)); NULL })
+  if (is.null(dt)) dt <- tryCatch({
+    url <- paste0("https://ec.europa.eu/eurostat/api/dissemination/sdmx/2.1/data/",
+                  code, "?format=SDMX-CSV&compressed=false")
+    tf  <- tempfile(fileext = ".csv")
+    download.file(url, tf, mode = "wb", quiet = TRUE)
+    x <- fread(tf, encoding = "UTF-8")
+    if (nrow(x) == 0) stop("empty table")
+    x[, way := "B_sdmx_api"]; x
+  }, error = function(e) { message("Option B failed for ", code, ": ", conditionMessage(e)); NULL })
+  if (is.null(dt)) stop("Both Option A and Option B failed for ", code)
+  dt   <- std_cols(dt)
+  keep <- intersect(c("unit", "icha11_hc", "icha11_hf", "geo", "time", "values", "flags", "way"), names(dt))
+  dt   <- dt[, ..keep]
+  fwrite(dt, raw_csv)
+  dt
+}
+
+max_run <- function(y) {
+  y <- sort(unique(y)); if (!length(y)) return(0L); if (length(y) == 1) return(1L)
+  r <- rle(diff(y) == 1); if (!any(r$values)) return(1L)
+  as.integer(max(r$lengths[r$values]) + 1L)
+}
+
+xgap <- theme(axis.title.x  = element_text(margin = margin(t = 14)),
+              axis.text.x   = element_text(margin = margin(t = 4)),
+              panel.spacing = unit(1.6, "lines"))
+save_fig <- function(p, name, w, h) {
+  ggsave(file.path(fig_dir, paste0(name, ".png")),  p, width = w, height = h, dpi = 1200)
+  ggsave(file.path(fig_dir, paste0(name, ".tiff")), p, width = w, height = h, dpi = 1200, compression = "lzw")
+  ggsave(file.path(fig_dir, paste0(name, ".pdf")),  p, width = w, height = h)
+}
+
+hchf <- get_sha("hlth_sha11_hchf")
+hf   <- get_sha("hlth_sha11_hf")
+hchf <- hchf[nchar(geo) == 2]
+hf   <- hf[nchar(geo) == 2]
+cat("hchf rows:", nrow(hchf), "| hf rows:", nrow(hf), "| source:", unique(hchf$way), "\n")
+
+variants <- list(
+  T1 = list(hf = c("HF11", "HF12_13", "HF2", "HF3"), hc = c("HC1_2", "HC3", "HC4", "HC5", "HC6", "HC7"),
+            desc = "4 schemes x 6 functions (government and compulsory insurance separate)"),
+  T2 = list(hf = c("HF1", "HF2", "HF3"),             hc = c("HC1_2", "HC3", "HC4", "HC5", "HC6"),
+            desc = "3 schemes x 5 personal-care functions (public = HF1, governance dropped)"),
+  T3 = list(hf = c("HF1", "HF2", "HF3"),             hc = c("HC1_2", "HC3", "HC4", "HC5"),
+            desc = "3 schemes x 4 core functions (preventive and governance dropped)"))
+main_var <- "T3"
+
+all_hf <- unique(unlist(lapply(variants, `[[`, "hf")))
+all_hc <- unique(unlist(lapply(variants, `[[`, "hc")))
+miss <- c(setdiff(all_hf, unique(hchf$icha11_hf)), setdiff(all_hc, unique(hchf$icha11_hc)))
+if (length(miss)) stop("Codes not found in hchf: ", paste(miss, collapse = ", "))
+
+cell_all <- hchf[icha11_hf %in% all_hf & icha11_hc %in% all_hc]
+unit_cov <- cell_all[!is.na(values), .(n_obs = .N, n_countries = uniqueN(geo),
+                                       first_year = min(time), last_year = max(time)), by = unit][order(-n_obs)]
+use_unit <- if ("MIO_NAC" %in% unit_cov$unit) "MIO_NAC" else unit_cov$unit[1]
+cat("Unit used:", use_unit, "\n")
+cell_all <- cell_all[unit == use_unit]
+
+flag_tab <- cell_all[, .N, by = .(flags)][order(-N)]
+cell_all[!is.na(flags) & grepl("c", flags), values := NA_real_]
+
+tot <- hchf[unit == use_unit & icha11_hc == "TOT_HC" & icha11_hf == "TOT_HF", .(geo, time, total = values)]
+
+fig_w <- 6.3
+
+lab <- data.table(
+  code  = c("TOT_HF", "HF1", "HF11", "HF12_13", "HF2", "HF21", "HF22", "HF23", "HF3", "HF4", "HF_UNK",
+            "TOT_HC", "HC1_2", "HC3", "HC4", "HC5", "HC6", "HC7", "HC_UNK"),
+  label = c("All financing schemes", "Government + compulsory schemes", "Government schemes",
+            "Compulsory contributory insurance + medical savings accounts", "Voluntary payment schemes",
+            "Voluntary health insurance", "NPISH financing schemes", "Enterprise financing schemes",
+            "Household out-of-pocket", "Rest of the world", "Unknown scheme",
+            "All functions", "Curative + rehabilitative care", "Long-term care (health)",
+            "Ancillary services", "Medical goods", "Preventive care",
+            "Governance and administration", "Unknown function"))
+codes <- rbind(
+  hchf[, .(dimension = "unit",      code = unit,      n_rows = .N), by = unit][, unit := NULL],
+  hchf[, .(dimension = "icha11_hc", code = icha11_hc, n_rows = .N), by = icha11_hc][, icha11_hc := NULL],
+  hchf[, .(dimension = "icha11_hf", code = icha11_hf, n_rows = .N), by = icha11_hf][, icha11_hf := NULL])
+codes <- merge(codes, lab, by = "code", all.x = TRUE)[order(dimension, code)]
+audit_variant <- function(vname) {
+  v  <- variants[[vname]]
+  ce <- cell_all[icha11_hf %in% v$hf & icha11_hc %in% v$hc]
+  geos <- sort(unique(ce$geo)); yrs <- sort(unique(ce$time))
+  grid <- CJ(geo = geos, time = yrs, icha11_hf = v$hf, icha11_hc = v$hc)
+  grid <- merge(grid, ce[, .(geo, time, icha11_hf, icha11_hc, values, flags)],
+                by = c("geo", "time", "icha11_hf", "icha11_hc"), all.x = TRUE)
+  grid[, status := fifelse(is.na(values), "missing", fifelse(values == 0, "zero", "positive"))]
+  nc <- length(v$hf) * length(v$hc)
+
+  cy <- grid[, .(n_pos = sum(status == "positive"), n_zero = sum(status == "zero"),
+                 n_miss = sum(status == "missing"),
+                 has_break = any(grepl("b", flags)),
+                 has_defdiff = any(grepl("d", flags))), by = .(geo, time)]
+  cy[, complete := n_miss == 0]
+  cy[, complete_pos := n_pos == nc]
+  cy[, cat := fifelse(complete_pos, "Complete, all positive",
+               fifelse(complete, "Complete, contains zeros",
+               fifelse(n_miss < nc, "Partial", "Empty")))]
+
+  cs <- cy[, .(n_years_any = sum(n_miss < nc), n_complete_years = sum(complete),
+               n_complete_pos = sum(complete_pos),
+               first_complete = if (any(complete)) min(time[complete]) else NA_integer_,
+               last_complete  = if (any(complete)) max(time[complete]) else NA_integer_,
+               longest_run = max_run(time[complete]),
+               n_break_years = sum(has_break & complete),
+               n_defdiff_years = sum(has_defdiff & complete)), by = geo][order(-n_complete_years)]
+
+  ok <- cy[complete == TRUE, .(geo, time)]
+  win <- rbindlist(lapply(yrs, function(s) rbindlist(lapply(yrs[yrs >= s + 5], function(e) {
+    need <- s:e
+    data.table(start = s, end = e, length = e - s + 1L,
+               n_countries = ok[time %in% need, .N, by = geo][N == length(need), .N])
+  }))))
+  if (nrow(win)) setorder(win, -n_countries, -length)
+
+  zp <- merge(grid, cy[, .(geo, time, complete)], by = c("geo", "time"))[complete == TRUE,
+          .(n_years = .N, n_zero = sum(status == "zero")), by = .(geo, icha11_hf, icha11_hc)]
+  zp[, pattern := fifelse(n_zero == n_years, "always zero", fifelse(n_zero > 0, "sometimes zero", "never zero"))]
+  zbc <- zp[, .(n_countries = .N, always_zero = sum(pattern == "always zero"),
+                sometimes_zero = sum(pattern == "sometimes zero")), by = .(icha11_hf, icha11_hc)][order(-always_zero, -sometimes_zero)]
+  zbg <- zp[pattern != "never zero", .(n_always = sum(pattern == "always zero"),
+                                       n_sometimes = sum(pattern == "sometimes zero"),
+                                       cells = paste0(icha11_hf, " x ", icha11_hc, " (", pattern, ")", collapse = "; ")),
+            by = geo][order(-n_always)]
+  zero_share <- grid[status != "missing", mean(status == "zero")]
+
+  ps <- grid[, .(parts_sum = sum(values, na.rm = TRUE)), by = .(geo, time)]
+  sc <- merge(merge(ps, tot, by = c("geo", "time")), cy[, .(geo, time, complete)], by = c("geo", "time"))[complete == TRUE]
+  sc[, ratio := parts_sum / total]
+
+  hm  <- hf[unit == use_unit & icha11_hf %in% v$hf & !is.na(values)]
+  mok <- hm[, .(n = uniqueN(icha11_hf)), by = .(geo, time)][n == length(v$hf)]
+
+  n8 <- cs[n_complete_years >= 8, .N]; n8r <- cs[longest_run >= 8, .N]
+  bw <- if (nrow(win)) win[1] else data.table(start = NA, end = NA, length = NA, n_countries = NA)
+  w8 <- if (nrow(win)) win[length >= 8][1] else bw
+  dec <- data.table(variant = vname, description = v$desc,
+                    size = paste(length(v$hf), "x", length(v$hc)),
+                    countries_any = uniqueN(cy[n_miss < nc]$geo),
+                    complete_countryyears = nrow(ok),
+                    margins_countryyears = nrow(mok),
+                    countries_ge8_complete = n8, countries_ge8_consecutive = n8r,
+                    best_window_6plus = paste0(bw$start, "-", bw$end), countries_in_it = bw$n_countries,
+                    best_window_8plus = paste0(w8$start, "-", w8$end), countries_in_8plus = w8$n_countries,
+                    zero_share_reported_cells = round(zero_share, 3),
+                    median_CHE_coverage = round(median(sc$ratio, na.rm = TRUE), 3),
+                    min_CHE_coverage = round(min(sc$ratio, na.rm = TRUE), 3),
+                    rule_20countries_8years = ifelse(n8 >= 20, "PASS", "FAIL"))
+  list(dec = dec, cy = cy[, variant := vname], cs = cs[, variant := vname],
+       win = head(win, 30)[, variant := vname], zbc = zbc[, variant := vname],
+       zbg = zbg[, variant := vname], sc = sc[, variant := vname], yrs = yrs)
+}
+
+res <- lapply(names(variants), audit_variant); names(res) <- names(variants)
+grab <- function(x) rbindlist(lapply(res, `[[`, x), fill = TRUE)
+decision <- grab("dec"); print(decision[, .(variant, size, countries_ge8_complete, best_window_8plus,
+                                            countries_in_8plus, zero_share_reported_cells, median_CHE_coverage,
+                                            rule_20countries_8years)])
+
+cy_m <- copy(res[[main_var]]$cy); cs_m <- res[[main_var]]$cs
+cy_m[, geo := factor(geo, levels = rev(cs_m$geo))]
+p <- ggplot(cy_m, aes(x = time, y = geo, fill = cat)) +
+  geom_tile(colour = "white", linewidth = 0.3) +
+  scale_fill_manual(values = c("Complete, all positive" = "#1b7837", "Complete, contains zeros" = "#7fbf7b",
+                               "Partial" = "#f1a340", "Empty" = "grey90"), name = NULL, drop = FALSE) +
+  scale_x_continuous(breaks = function(l) { y <- res[[main_var]]$yrs; y[(max(y) - y) %% 4 == 0] }) +
+  labs(x = "Year", y = NULL) +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom", panel.grid = element_blank()) + xgap
+save_fig(p, "figOR1_1_coverage", w = fig_w, h = 7.6)
+
+readme <- data.table(sheet = c("decision", "codes", "unit_coverage", "flags", "country_summary", "country_year",
+                               "balanced_windows", "zero_by_cell", "zero_by_country", "sum_check" ),
+                     content = c("One row per table variant (T1, T2, T3)",
+                                 "Codes found in hchf", "Coverage of each unit", "Eurostat flags in the cells used",
+                                 "Completeness per country and variant", "Completeness per country-year and variant",
+                                 "Top 30 balanced windows per variant", "Zero pattern per cell", "Zero cells per country",
+                                 "Table total / current health expenditure"))
+wb <- createWorkbook()
+sheets <- list(README = readme, decision = decision, codes = codes, unit_coverage = unit_cov, flags = flag_tab,
+               country_summary = grab("cs"), country_year = grab("cy")[order(variant, geo, time)],
+               balanced_windows = grab("win"), zero_by_cell = grab("zbc"), zero_by_country = grab("zbg"),
+               sum_check = grab("sc")[order(variant, ratio)])
+for (s in names(sheets)) { addWorksheet(wb, s); writeData(wb, s, sheets[[s]]) }
+saveWorkbook(wb, file.path(out_dir, "step01_data_audit.xlsx"), overwrite = TRUE)
+
+# ---------------------------------------------------------------------
+# Step 02  Balanced panel and decomposition functions
+# ---------------------------------------------------------------------
+
+s1_hf <- variants$T3$hf; s1_hc <- variants$T3$hc
+dflag_geo <- c("DE", "AT", "CY")
+covid_end <- 2019L
+approaches <- c("Z1_amalgamation", "Z2_replacement")
+cut_agree <- 0.85; cut_rho <- 0.80; cut_int <- 0.05
+
+t3 <- cell_all[icha11_hf %in% s1_hf & icha11_hc %in% s1_hc,
+               .(geo, time, hf = icha11_hf, hc = icha11_hc, x = values)]
+t3[x < 0, x := NA_real_]
+full_cy <- t3[!is.na(x), .N, by = .(geo, time)][N == length(s1_hf) * length(s1_hc), .(geo, time)]
+t3 <- merge(t3, full_cy, by = c("geo", "time"))
+t3 <- t3[, if (sum(x) > 0) .SD, by = .(geo, time)]
+
+yrs1 <- sort(unique(t3$time))
+win1 <- rbindlist(lapply(yrs1, function(s) rbindlist(lapply(yrs1[yrs1 >= s + 7], function(e) {
+  g <- unique(t3[, .(geo, time)])[time %in% s:e, .N, by = geo][N == e - s + 1, geo]
+  data.table(start = s, end = e, len = e - s + 1L, n = length(g), geos = paste(sort(g), collapse = ","))
+}))))
+setorder(win1, -n, -len, -end)
+t0 <- win1$start[1]; t1 <- win1$end[1]
+geos1 <- strsplit(win1$geos[1], ",")[[1]]
+bal <- t3[geo %in% geos1 & time %between% c(t0, t1)]
+bal[, key := paste(geo, time, sep = "_")]
+cat("Balanced panel:", t0, "-", t1, "|", length(geos1), "countries\n")
+
+periods <- list(full = c(t0, t1))
+if (covid_end - t0 >= 3 && covid_end < t1) periods$precovid <- c(t0, covid_end)
+
+to_mat <- function(d) {
+  m <- matrix(0, length(s1_hf), length(s1_hc), dimnames = list(s1_hf, s1_hc))
+  m[cbind(match(d$hf, s1_hf), match(d$hc, s1_hc))] <- d$x
+  m
+}
+mult_repl <- function(p, f = 0.65) {
+  z <- p == 0; if (!any(z)) return(p)
+  d <- f * min(p[!z])
+  p[!z] <- p[!z] * (1 - sum(z) * d); p[z] <- d
+  p
+}
+prep_tab <- function(m, a) {
+  if (a == "Z1_amalgamation")
+    m <- rbind(PUB = m["HF1", ], PRIV = colSums(m[c("HF2", "HF3"), , drop = FALSE]))
+  p <- m / sum(m)
+  list(raw = p, pos = mult_repl(p), n_zero = sum(p == 0))
+}
+coda_A <- function(p) {
+  L <- log(p); g <- mean(L); rm <- rowMeans(L); cm <- colMeans(L)
+  list(row = rm - g, col = cm - g,
+       int = L - outer(rm, rep(1, ncol(L))) - outer(rep(1, nrow(L)), cm) + g)
+}
+coda_B <- function(p) {
+  d <- data.frame(y = as.vector(log(p)),
+                  r = factor(rep(rownames(p), ncol(p)), levels = rownames(p)),
+                  c = factor(rep(colnames(p), each = nrow(p)), levels = colnames(p)))
+  f <- lm(y ~ r + c, data = d)
+  list(row = tapply(d$y, d$r, mean) - mean(d$y), col = tapply(d$y, d$c, mean) - mean(d$y),
+       int = matrix(residuals(f), nrow(p), ncol(p), dimnames = dimnames(p)))
+}
+coda_parts <- function(p) tryCatch(coda_A(p), error = function(e) coda_B(p))
+shift_share <- function(m0, m1) {
+  w0 <- colSums(m0); w1 <- colSums(m1)
+  r0 <- sweep(m0, 2, w0, "/"); r1 <- sweep(m1, 2, w1, "/")
+  r0[!is.finite(r0)] <- 0; r1[!is.finite(r1)] <- 0
+  mix    <- as.vector(((r0 + r1) / 2) %*% (w1 - w0))
+  within <- as.vector((r1 - r0) %*% ((w0 + w1) / 2))
+  names(mix) <- names(within) <- rownames(m0)
+  list(mix = mix, within = within)
+}
+kappa2 <- function(a, b) {
+  po <- mean(a == b); pa <- mean(a); pb <- mean(b)
+  pe <- pa * pb + (1 - pa) * (1 - pb); if (pe >= 1) return(NA_real_); (po - pe) / (1 - pe)
+}
+
+mats  <- lapply(split(bal, by = "key"), to_mat)
+tabs  <- lapply(setNames(approaches, approaches), function(a) lapply(mats, prep_tab, a = a))
+parts <- lapply(tabs, function(tl) lapply(tl, function(t) coda_parts(t$pos)))
+
+# ---------------------------------------------------------------------
+# Step 03  Measures of change and year-to-year noise level
+# ---------------------------------------------------------------------
+
+sn_cut    <- 2
+h_cut     <- 0.5
+min_hid   <- 5
+rho_cut   <- 0.80; agr_cut <- 0.85
+small_col <- 0.01
+
+periods2 <- list(full = list(a = t0:(t0 + 2), b = (t1 - 2):t1))
+if (covid_end - t0 >= 3 && covid_end < t1)
+  periods2$precovid <- list(a = t0:(t0 + 1), b = (covid_end - 1):covid_end)
+
+avg_raw <- function(g, yy, a) {
+  Reduce(`+`, lapply(paste(g, yy, sep = "_"), function(k) tabs[[a]][[k]]$raw)) / length(yy)
+}
+avg_pos <- function(g, yy, a) {
+  L <- Reduce(`+`, lapply(paste(g, yy, sep = "_"), function(k) log(tabs[[a]][[k]]$pos))) / length(yy)
+  m <- exp(L); m / sum(m)
+}
+within_share <- function(M) {
+  r <- sweep(M, 2, colSums(M), "/"); r[!is.finite(r)] <- 0; r
+}
+col_clr <- function(G) { L <- log(G); sweep(L, 2, colMeans(L)) }
+
+hid_A <- function(A0, A1, G0, G1) {
+  w  <- unname((colSums(A0) + colSums(A1)) / 2)
+  het_com <- function(D, w) {
+    cm <- as.vector(D %*% w)
+    c(het = sum(sweep((D - cm)^2, 2, w, "*")), com = sum(cm^2))
+  }
+  Da <- within_share(A1) - within_share(A0)
+  Dl <- col_clr(G1) - col_clr(G0)
+  ar <- het_com(Da, w); lw <- het_com(Dl, w); lu <- het_com(Dl, rep(1 / ncol(Dl), ncol(Dl)))
+  c(het_arith = ar[["het"]], com_arith = ar[["com"]],
+    het_logw  = lw[["het"]], com_logw  = lw[["com"]],
+    het_log   = lu[["het"]], com_log   = lu[["com"]], min_w = min(w))
+}
+hid_B <- function(A0, A1, G0, G1) {
+  J <- ncol(A0); w <- unname((colSums(A0) + colSums(A1)) / 2)
+  one <- function(D, w) {
+    cm <- rep(0, nrow(D)); for (j in 1:J) cm <- cm + w[j] * D[, j]
+    het <- 0; for (j in 1:J) het <- het + w[j] * sum((D[, j] - cm)^2)
+    c(het = unname(het), com = unname(sum(cm^2)))
+  }
+  Da <- matrix(0, nrow(A0), J); Dl <- Da
+  for (j in 1:J) {
+    s0 <- if (sum(A0[, j]) > 0) A0[, j] / sum(A0[, j]) else 0 * A0[, j]
+    s1 <- if (sum(A1[, j]) > 0) A1[, j] / sum(A1[, j]) else 0 * A1[, j]
+    Da[, j] <- s1 - s0
+    l0 <- log(G0[, j]); l1 <- log(G1[, j]); Dl[, j] <- (l1 - mean(l1)) - (l0 - mean(l0))
+  }
+  ar <- one(Da, w); lw <- one(Dl, w); lu <- one(Dl, rep(1 / J, J))
+  c(het_arith = ar[["het"]], com_arith = ar[["com"]], het_logw = lw[["het"]], com_logw = lw[["com"]],
+    het_log = lu[["het"]], com_log = lu[["com"]], min_w = min(w))
+}
+hid <- function(...) tryCatch(hid_A(...), error = function(e) hid_B(...))
+Hr  <- function(h, c) ifelse(h + c > 0, h / (h + c), NA_real_)
+
+chk_pairs <- CJ(a = approaches, g = geos1, y = t0:(t1 - 1))
+method_check2 <- chk_pairs[, {
+  k0 <- paste(g, y, sep = "_"); k1 <- paste(g, y + 1, sep = "_")
+  x0 <- tabs[[a]][[k0]]; x1 <- tabs[[a]][[k1]]
+  .(max_abs_diff = max(abs(hid_A(x0$raw, x1$raw, x0$pos, x1$pos) - hid_B(x0$raw, x1$raw, x0$pos, x1$pos))))
+}, by = .(a, g, y)][, .(max_abs_diff_A_vs_B = max(max_abs_diff)), by = .(approach = a)]
+print(method_check2)
+
+noise <- chk_pairs[, {
+  x0 <- tabs[[a]][[paste(g, y, sep = "_")]]; x1 <- tabs[[a]][[paste(g, y + 1, sep = "_")]]
+  as.list(hid(x0$raw, x1$raw, x0$pos, x1$pos))
+}, by = .(a, g, y)]
+noise_med <- noise[, .(n_pairs = .N,
+                       nz_het_arith = median(het_arith), nz_tot_arith = median(het_arith + com_arith),
+                       nz_het_logw  = median(het_logw),  nz_tot_logw  = median(het_logw + com_logw),
+                       nz_het_log   = median(het_log),   nz_tot_log   = median(het_log + com_log)),
+                   by = .(approach = a, geo = g)]
+
+# ---------------------------------------------------------------------
+# Step 04  Main decomposition, designs and Fig. 1 (Table 2, Online Resources 2-3)
+# ---------------------------------------------------------------------
+
+tab_lab <- c(Z1_amalgamation = "2x4 public/private",
+             Z2_replacement  = "3x4 public/voluntary/out-of-pocket")
+min_robust <- 5
+jump_cut   <- 0.5
+max_brk    <- 1/3
+cname <- c(AT = "Austria", BA = "Bosnia and Herzegovina", BE = "Belgium", CH = "Switzerland", CY = "Cyprus",
+           DE = "Germany", DK = "Denmark", EE = "Estonia", EL = "Greece", ES = "Spain", FR = "France",
+           HR = "Croatia", HU = "Hungary", IE = "Ireland", IT = "Italy", LI = "Liechtenstein", LT = "Lithuania",
+           LU = "Luxembourg", LV = "Latvia", MT = "Malta", NL = "Netherlands", PL = "Poland", PT = "Portugal",
+           RO = "Romania", SI = "Slovenia")
+
+raw_of <- function(a, g, yy) avg_raw(g, yy, a)
+w_of   <- function(A0, A1) unname((colSums(A0) + colSums(A1)) / 2)
+d_of   <- function(A0, A1) within_share(A1) - within_share(A0)
+hc_a   <- function(D, w) {
+  cm <- as.vector(D %*% w)
+  c(het = sum(sweep((D - cm)^2, 2, w, "*")), com = sum(cm^2))
+}
+measure <- function(a, g, D, w, lab) {
+  x <- hc_a(D, w); nz <- noise_med[approach == a & geo == g]
+  H <- Hr(x[["het"]], x[["com"]])
+  valid  <- (x[["het"]] + x[["com"]]) / nz$nz_tot_arith >= sn_cut
+  hidden <- valid && isTRUE(H > h_cut) && x[["het"]] / nz$nz_het_arith >= sn_cut
+  data.table(approach = a, table = tab_lab[[a]], geo = g, variant = lab, H = H,
+             hidden_pp = 100 * sqrt(x[["het"]]), common_pp = 100 * sqrt(x[["com"]]),
+             valid = valid, hidden = hidden)
+}
+
+brk <- cell_all[icha11_hf %in% s1_hf & icha11_hc %in% s1_hc & geo %in% geos1,
+                .(has_b = any(grepl("b", flags))), by = .(geo, time)]
+ann <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  rbindlist(lapply(t0:(t1 - 1), function(y) {
+    A0 <- tabs[[a]][[paste(g, y, sep = "_")]]$raw; A1 <- tabs[[a]][[paste(g, y + 1, sep = "_")]]$raw
+    x <- hc_a(d_of(A0, A1), w_of(A0, A1))
+    data.table(approach = a, geo = g, year = y + 1, het = x[["het"]], com = x[["com"]])
+  }))
+}))))
+ann <- merge(ann, brk[, .(geo, year = time, has_b)], by = c("geo", "year"), all.x = TRUE)
+ann[is.na(has_b), has_b := FALSE]
+
+variants3 <- list(E1_main_3yr = list(a = t0:(t0 + 2), b = (t1 - 2):t1),
+                  E2_single_years = list(a = t0, b = t1),
+                  E3_inner_3yr = list(a = (t0 + 1):(t0 + 3), b = (t1 - 3):(t1 - 1)))
+res3 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  out <- rbindlist(lapply(names(variants3), function(vn) {
+    A0 <- raw_of(a, g, variants3[[vn]]$a); A1 <- raw_of(a, g, variants3[[vn]]$b)
+    measure(a, g, d_of(A0, A1), w_of(A0, A1), vn)
+  }))
+  ys <- t0:(t1 - 1)
+  keep <- ys[!ann[approach == a & geo == g & year %in% (ys + 1)][order(year), has_b]]
+  D4 <- Reduce(`+`, lapply(keep, function(y) d_of(tabs[[a]][[paste(g, y, sep = "_")]]$raw,
+                                                  tabs[[a]][[paste(g, y + 1, sep = "_")]]$raw)),
+               accumulate = FALSE)
+  if (is.null(D4)) D4 <- 0 * within_share(tabs[[a]][[paste(g, t0, sep = "_")]]$raw)
+  A0 <- tabs[[a]][[paste(g, t0, sep = "_")]]$raw; A1 <- tabs[[a]][[paste(g, t1, sep = "_")]]$raw
+  rbind(out, measure(a, g, D4, w_of(A0, A1), "E4_break_adjusted"))
+}))))
+
+rob <- dcast(res3, approach + table + geo ~ variant, value.var = "hidden")
+rob[, n_alt := (E2_single_years + E3_inner_3yr + E4_break_adjusted)]
+rob[, robust := E1_main_3yr & n_alt >= 2]
+main3 <- res3[variant == "E1_main_3yr", .(approach, geo, H_main = H, hidden_pp, common_pp, valid_main = valid)]
+rob <- merge(rob, main3, by = c("approach", "geo"))
+
+tp <- ann[, .(sum_het = sum(het), max_share = max(het) / sum(het), jump_year = year[which.max(het)],
+              jump_in_break = has_b[which.max(het)], n_break_years = sum(has_b)), by = .(approach, geo)]
+tp[, jump := max_share > jump_cut]
+rob <- merge(rob, tp, by = c("approach", "geo"))
+year_mean <- ann[, .(mean_het = mean(het), mean_com = mean(com), n_break = sum(has_b)), by = .(approach, year)]
+
+cells3 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  A0 <- raw_of(a, g, variants3$E1_main_3yr$a); A1 <- raw_of(a, g, variants3$E1_main_3yr$b)
+  D <- d_of(A0, A1); w <- w_of(A0, A1); cm <- as.vector(D %*% w)
+  dev <- D - cm; contrib <- sweep(dev^2, 2, w, "*")
+  data.table(approach = a, table = tab_lab[[a]], geo = g,
+             payer = rep(rownames(D), ncol(D)), func = rep(colnames(D), each = nrow(D)),
+             func_weight = rep(w, each = nrow(D)),
+             change_pp = 100 * as.vector(D),
+             common_pp = 100 * rep(cm, ncol(D)),
+             share_of_hidden = as.vector(contrib) / sum(contrib))
+}))))
+off3 <- cells3[, .(gross_pp = sum(func_weight * abs(change_pp)),
+                   net_pp = abs(sum(func_weight * change_pp))),
+               by = .(approach, table, geo, payer)]
+off3[, cancelled_share := fifelse(gross_pp > 0, 1 - net_pp / gross_pp, NA_real_)]
+fn_lab <- c(HC1_2 = "curative", HC3 = "long-term care", HC4 = "ancillary", HC5 = "medical goods")
+story <- cells3[payer %in% c("PRIV", "HF3") & approach == "Z1_amalgamation" | payer == "HF3" & approach == "Z2_replacement",
+                .(story = paste(sprintf("%s %+.1f pp", fn_lab[func], change_pp)[order(-abs(change_pp))][1:3],
+                                collapse = "; ")), by = .(approach, table, geo, payer)]
+
+r2 <- rob[approach == "Z1_amalgamation"]
+n_rob   <- r2[robust == TRUE, .N]
+n_brkj  <- r2[robust == TRUE & jump == TRUE & jump_in_break == TRUE, .N]
+R1 <- n_rob >= min_robust
+R2 <- n_rob > 0 && n_brkj / n_rob <= max_brk
+print(rob[approach == "Z1_amalgamation" & (E1_main_3yr | robust),
+          .(geo, E1_main_3yr, E2_single_years, E3_inner_3yr, E4_break_adjusted, robust,
+            hidden_pp = round(hidden_pp, 1), common_pp = round(common_pp, 1), jump, jump_year, jump_in_break)])
+
+fd3_src <- rob[, .(approach, table, geo, robust, hidden_pp, common_pp)]
+fd3_src[approach == "Z1_amalgamation", `:=`(hidden_pp = hidden_pp / sqrt(2), common_pp = common_pp / sqrt(2))]
+fd3 <- melt(fd3_src[, .(table, geo, robust, hidden_pp, common_pp)], id.vars = c("table", "geo", "robust"),
+            variable.name = "part", value.name = "pp")
+fd3[, part := factor(part, levels = c("hidden_pp", "common_pp"),
+                     labels = c("Function-specific change", "Common change"))]
+fd3[, table := factor(table, levels = tab_lab,
+                      labels = c("Two payers: private share", "Three payers: all payers"))]
+grp3 <- c(BA = "Fully robust", CH = "Fully robust", DK = "Fully robust", HU = "Fully robust", LT = "Fully robust",
+          MT = "Fully robust", BE = "Core", EL = "Core", EE = "Main rule", IT = "Main rule", LI = "Main rule",
+          NL = "Break-sensitive", PT = "Below noise")
+grp_lev <- c("Fully robust", "Core", "Main rule", "Break-sensitive", "Common", "Below noise")
+fd3[, group := factor(fifelse(as.character(geo) %in% names(grp3), grp3[as.character(geo)], "Common"), levels = grp_lev)]
+ord <- rob[approach == "Z1_amalgamation"][order(hidden_pp - common_pp), geo]
+fd3[, geo := factor(cname[as.character(geo)], levels = cname[ord])]
+p3 <- ggplot(fd3, aes(x = pp, y = geo, shape = part)) +
+  geom_line(aes(group = geo), colour = "grey70", linewidth = 0.4) +
+  geom_point(size = 1.8) +
+  facet_grid(group ~ table, scales = "free_y", space = "free_y") +
+  scale_x_continuous(breaks = seq(0, 50, 10)) +
+  scale_shape_manual(values = c(16, 1), name = NULL) +
+  labs(x = "Change (percentage points)", y = NULL) +
+  theme_bw(base_size = 10) + theme(legend.position = "bottom") + xgap +
+  theme(strip.text.y = element_text(angle = 0, hjust = 0),
+        panel.spacing.y = unit(0.4, "lines"))
+save_fig(p3, "fig1_change_components", w = fig_w, h = 7.4)
+
+readme3 <- data.table(sheet = c("robust_summary", "variants", "cell_contrib", "offsetting",
+                                "story", "annual_changes", "year_mean"),
+                      content = c("Hidden yes/no per end-point variant, robustness, time profile",
+                                  "All measures per variant", "Contribution of each cell to the hidden change",
+                                  "Gross vs net within-function change per payer (cancelled share)",
+                                  "Top 3 function changes of the private / out-of-pocket share",
+                                  "Year-to-year hidden and common change with break flags",
+                                  "Mean annual change across countries"))
+wb3 <- createWorkbook()
+sh3 <- list(README = readme3, robust_summary = rob[order(approach, -robust, -hidden_pp)],
+            variants = res3, cell_contrib = cells3[order(approach, geo, -share_of_hidden)],
+            offsetting = off3[order(approach, payer, -cancelled_share)], story = story,
+            annual_changes = ann[order(approach, geo, year)], year_mean = year_mean)
+for (s in names(sh3)) { addWorksheet(wb3, s); writeData(wb3, s, sh3[[s]]) }
+saveWorkbook(wb3, file.path(out_dir, "step04_decomposition.xlsx"), overwrite = TRUE)
+
+# ---------------------------------------------------------------------
+# Step 05  COVID-19 scenarios (Online Resource 4)
+# ---------------------------------------------------------------------
+
+keep_share <- 2/3
+scen_list  <- c("S0_none", "S1_covid_testing_in_HC4", "S2_covid_testing_outside", "S3_drop_HC4")
+
+cov <- hchf[unit == use_unit & icha11_hc %in% paste0("HCCOV", 1:5) & icha11_hf %in% s1_hf &
+              geo %in% geos1 & time %between% c(t0, t1),
+            .(geo, time, hf = icha11_hf, cov = icha11_hc, x = values, flags)]
+cov[!is.na(flags) & grepl("c", flags), x := NA_real_]
+cov_cover <- cov[, .(cells_reported = sum(!is.na(x)), total_mio = sum(x, na.rm = TRUE)),
+                 by = .(geo, time, cov)][order(geo, time, cov)]
+
+cov_mat <- function(g, y, code) {
+  v <- setNames(rep(0, length(s1_hf)), s1_hf)
+  d <- cov[geo == g & time == y & cov == code & !is.na(x)]
+  if (nrow(d)) v[d$hf] <- d$x
+  v
+}
+
+n_floor <- 0L
+scen_level <- function(scen, g, y) {
+  m <- mats[[paste(g, y, sep = "_")]]
+  if (scen %in% c("S1_covid_testing_in_HC4", "S2_covid_testing_outside")) {
+    m[, "HC1_2"] <- m[, "HC1_2"] - cov_mat(g, y, "HCCOV1")
+    m[, "HC5"]   <- m[, "HC5"]   - cov_mat(g, y, "HCCOV4")
+    if (scen == "S1_covid_testing_in_HC4")
+      m[, "HC4"] <- m[, "HC4"] - cov_mat(g, y, "HCCOV2")
+    if (any(m < 0)) { n_floor <<- n_floor + sum(m < 0); m[m < 0] <- 0 }
+  }
+  if (scen == "S3_drop_HC4") m <- m[, colnames(m) != "HC4", drop = FALSE]
+  m
+}
+scen_raw <- function(scen, a, g, yy) {
+  Reduce(`+`, lapply(yy, function(y) {
+    m <- scen_level(scen, g, y)
+    if (a == "Z1_amalgamation") m <- rbind(PUB = m["HF1", ], PRIV = colSums(m[c("HF2", "HF3"), , drop = FALSE]))
+    m / sum(m)
+  })) / length(yy)
+}
+
+run_scen <- function(scen) rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  annual <- rbindlist(lapply(t0:(t1 - 1), function(y) {
+    A0 <- scen_raw(scen, a, g, y); A1 <- scen_raw(scen, a, g, y + 1)
+    x <- hc_a(d_of(A0, A1), w_of(A0, A1))
+    data.table(year = y + 1, het = x[["het"]], com = x[["com"]], D = list(d_of(A0, A1)))
+  }))
+  bg <- brk[geo == g]
+  annual[, has_b := bg$has_b[match(year, bg$time)]]
+  annual[is.na(has_b), has_b := FALSE]
+  nz_tot <- median(annual$het + annual$com); nz_het <- median(annual$het)
+  one <- function(D, w, lab) {
+    x <- hc_a(D, w); H <- Hr(x[["het"]], x[["com"]])
+    valid  <- (x[["het"]] + x[["com"]]) / nz_tot >= sn_cut
+    hidden <- valid && isTRUE(H > h_cut) && x[["het"]] / nz_het >= sn_cut
+    data.table(variant = lab, H = H, hidden_pp = 100 * sqrt(x[["het"]]),
+               common_pp = 100 * sqrt(x[["com"]]), valid = valid, hidden = hidden)
+  }
+  out <- rbindlist(lapply(names(variants3), function(vn) {
+    A0 <- scen_raw(scen, a, g, variants3[[vn]]$a); A1 <- scen_raw(scen, a, g, variants3[[vn]]$b)
+    one(d_of(A0, A1), w_of(A0, A1), vn)
+  }))
+  kept <- annual[has_b == FALSE]
+  D4 <- if (nrow(kept)) Reduce(`+`, kept$D) else 0 * annual$D[[1]]
+  A0 <- scen_raw(scen, a, g, t0); A1 <- scen_raw(scen, a, g, t1)
+  out <- rbind(out, one(D4, w_of(A0, A1), "E4_break_adjusted"))
+  out[, `:=`(scenario = scen, approach = a, table = tab_lab[[a]], geo = g)]
+  out
+}))))
+
+res4 <- rbindlist(lapply(scen_list, run_scen))
+rob4 <- dcast(res4, scenario + approach + table + geo ~ variant, value.var = "hidden")
+rob4[, n_alt := E2_single_years + E3_inner_3yr + E4_break_adjusted]
+rob4[, robust := E1_main_3yr & n_alt >= 2]
+rob4[, headline := robust & E4_break_adjusted]
+rob4[, break_sensitive := robust & !E4_break_adjusted]
+rob4 <- merge(rob4, res4[variant == "E1_main_3yr", .(scenario, approach, geo, H, hidden_pp, common_pp)],
+              by = c("scenario", "approach", "geo"))
+
+chk4 <- merge(rob4[scenario == "S0_none", .(approach, geo, robust_s0 = robust, hidden_pp_s0 = hidden_pp)],
+              rob[, .(approach, geo, robust_s3 = robust, hidden_pp_s3 = hidden_pp)], by = c("approach", "geo"))
+check_s0 <- data.table(same_robust_flags = all(chk4$robust_s0 == chk4$robust_s3),
+                       max_abs_diff_hidden_pp = max(abs(chk4$hidden_pp_s0 - chk4$hidden_pp_s3)),
+                       cells_floored_at_zero = n_floor)
+print(check_s0)
+
+base_rob <- rob4[scenario == "S0_none" & robust == TRUE, .(approach, geo)]
+stab <- rob4[, {
+  b <- base_rob[approach == .BY$approach, geo]
+  .(n_robust = sum(robust), n_headline = sum(headline),
+    kept_from_baseline = sum(robust & geo %in% b), baseline_n = length(b),
+    kept_share = if (length(b)) sum(robust & geo %in% b) / length(b) else NA_real_,
+    robust_geos = paste(sort(geo[robust]), collapse = ","),
+    break_sensitive_geos = paste(sort(geo[break_sensitive]), collapse = ","),
+    lost_geos = paste(sort(setdiff(b, geo[robust])), collapse = ","),
+    new_geos = paste(sort(setdiff(geo[robust], b)), collapse = ","))
+}, by = .(scenario, approach, table)]
+stab[, survives := n_robust >= min_robust & kept_share >= keep_share]
+print(stab[, .(scenario, table, n_robust, n_headline, kept_share = round(kept_share, 2), lost_geos, survives)])
+
+s4 <- stab[approach == "Z1_amalgamation" & scenario != "S0_none"]
+
+readme4 <- data.table(sheet = c("scenario_summary", "country_by_scenario", "variants", "covid_coverage",
+                                "s0_check", "scenarios"),
+                      content = c("Robust countries per scenario and table",
+                                  "Robustness flags per country and scenario", "All end-point variants",
+                                  "COVID-19 memorandum items reported per country and year",
+                                  "S0 must equal the main analysis", "Definition of the scenarios"))
+scen_def <- data.table(scenario = scen_list,
+                       definition = c("No adjustment",
+                                      "HCCOV1 removed from curative, HCCOV4 from medical goods, HCCOV2 from ancillary",
+                                      "HCCOV1 removed from curative, HCCOV4 from medical goods (testing outside the table)",
+                                      "Ancillary services (HC4) dropped, no COVID adjustment"))
+wb4 <- createWorkbook()
+sh4 <- list(README = readme4, scenario_summary = stab,
+            country_by_scenario = rob4[order(approach, scenario, -robust, -hidden_pp)],
+            variants = res4[order(scenario, approach, geo, variant)], covid_coverage = cov_cover,
+            s0_check = check_s0, scenarios = scen_def)
+for (s in names(sh4)) { addWorksheet(wb4, s); writeData(wb4, s, sh4[[s]]) }
+saveWorkbook(wb4, file.path(out_dir, "step05_covid.xlsx"), overwrite = TRUE)
+
+# ---------------------------------------------------------------------
+# Step 06  Total CHE, noise factors, COVID-19 floors, voluntary schemes, Fig. 2 (Online Resources 3, 4, 6, 7)
+# ---------------------------------------------------------------------
+
+k_grid  <- c(1.5, 2, 2.5, 3)
+win_a   <- variants3$E1_main_3yr$a; win_b <- variants3$E1_main_3yr$b
+
+che_codes <- c("TOT_HF", "HF1", "HF2", "HF3")
+che_A <- tryCatch({
+  x <- hf[unit == use_unit & icha11_hf %in% che_codes & geo %in% geos1 & time %between% c(t0, t1),
+          .(geo, time, hf = icha11_hf, v = values)]
+  if (!nrow(x)) stop("no rows"); x
+}, error = function(e) { message("Option A (hf table) failed: ", conditionMessage(e)); NULL })
+che_B <- hchf[unit == use_unit & icha11_hc == "TOT_HC" & icha11_hf %in% che_codes &
+                geo %in% geos1 & time %between% c(t0, t1), .(geo, time, hf = icha11_hf, v = values)]
+che_long <- if (is.null(che_A)) che_B else {
+  m <- merge(che_A, che_B, by = c("geo", "time", "hf"), all = TRUE, suffixes = c("_A", "_B"))
+  m[, .(geo, time, hf, v = fifelse(is.na(v_A), v_B, v_A), src = fifelse(is.na(v_A), "B", "A"))]
+}
+che <- dcast(che_long, geo + time ~ hf, value.var = "v")
+che[, `:=`(priv_che = (HF2 + HF3) / TOT_HF, pub_che = HF1 / TOT_HF)]
+
+four <- rbindlist(lapply(names(mats), function(k) {
+  m <- mats[[k]]; g <- substr(k, 1, 2); y <- as.integer(substr(k, 4, 7))
+  data.table(geo = g, time = y, f4_tot = sum(m), f4_priv = sum(m[c("HF2", "HF3"), ]))
+}))
+che <- merge(che, four, by = c("geo", "time"))
+che[, `:=`(priv_4f = f4_priv / f4_tot, cover_4f = f4_tot / TOT_HF,
+           priv_rest = fifelse(TOT_HF - f4_tot > 0, (HF2 + HF3 - f4_priv) / (TOT_HF - f4_tot), NA_real_))]
+
+che_cmp <- che[, .(cover_4f = mean(cover_4f),
+                   priv_che_0 = 100 * mean(priv_che[time %in% win_a]), priv_che_1 = 100 * mean(priv_che[time %in% win_b]),
+                   priv_4f_0  = 100 * mean(priv_4f[time %in% win_a]),  priv_4f_1  = 100 * mean(priv_4f[time %in% win_b]),
+                   priv_rest_0 = 100 * mean(priv_rest[time %in% win_a]), priv_rest_1 = 100 * mean(priv_rest[time %in% win_b])),
+               by = geo]
+che_cmp[, `:=`(d_che_pp = priv_che_1 - priv_che_0, d_4f_pp = priv_4f_1 - priv_4f_0, d_rest_pp = priv_rest_1 - priv_rest_0)]
+ss <- rbindlist(lapply(geos1, function(g) {
+  x <- shift_share(raw_of("Z1_amalgamation", g, win_a), raw_of("Z1_amalgamation", g, win_b))
+  data.table(geo = g, within_pp = 100 * x$within[["PRIV"]], mix_pp = 100 * x$mix[["PRIV"]])
+}))
+che_cmp <- merge(che_cmp, ss, by = "geo")
+che_cmp <- merge(che_cmp, off3[approach == "Z1_amalgamation" & payer == "PRIV",
+                               .(geo, gross_within_pp = gross_pp, kappa_priv = cancelled_share)], by = "geo")
+che_cmp[, gap_che_4f_pp := d_che_pp - d_4f_pp]
+
+ch_list <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  out <- lapply(names(variants3), function(vn) {
+    A0 <- raw_of(a, g, variants3[[vn]]$a); A1 <- raw_of(a, g, variants3[[vn]]$b)
+    data.table(approach = a, geo = g, variant = vn, D = list(d_of(A0, A1)), w = list(w_of(A0, A1)))
+  })
+  A0 <- tabs[[a]][[paste(g, t0, sep = "_")]]$raw; A1 <- tabs[[a]][[paste(g, t1, sep = "_")]]$raw
+  ys <- t0:(t1 - 1); bset <- brk[geo == g & has_b == TRUE, time]
+  sum_d <- function(keep) if (length(keep)) Reduce(`+`, lapply(keep, function(y)
+    d_of(tabs[[a]][[paste(g, y, sep = "_")]]$raw, tabs[[a]][[paste(g, y + 1, sep = "_")]]$raw))) else 0 * d_of(A0, A1)
+  k4  <- ys[!((ys + 1) %in% bset)]
+  k4b <- ys[!((ys + 1) %in% bset | ys %in% bset)]
+  rbind(rbindlist(out),
+        data.table(approach = a, geo = g, variant = "E4_break_adjusted", D = list(sum_d(k4)), w = list(w_of(A0, A1))),
+        data.table(approach = a, geo = g, variant = "E4b_break_window", D = list(sum_d(k4b)), w = list(w_of(A0, A1))))
+}))))
+
+classify_k <- function(k) {
+  r <- ch_list[, {
+    aa <- .BY$approach; gg <- .BY$geo
+    x <- hc_a(D[[1]], w[[1]]); nz <- noise_med[approach == aa & geo == gg]
+    H <- Hr(x[["het"]], x[["com"]])
+    valid <- (x[["het"]] + x[["com"]]) / nz$nz_tot_arith >= k
+    .(H = H, valid = valid, hidden = valid && isTRUE(H > h_cut) && x[["het"]] / nz$nz_het_arith >= k)
+  }, by = .(approach, geo, variant)]
+  r[, k := k]; r
+}
+thr <- rbindlist(lapply(k_grid, classify_k))
+thr_w <- dcast(thr, k + approach + geo ~ variant, value.var = "hidden")
+thr_w[, robust := E1_main_3yr & (E2_single_years + E3_inner_3yr + E4_break_adjusted) >= 2]
+thr_w[, break_sensitive := robust & !E4_break_adjusted]
+thr_w[, robust_b := E1_main_3yr & (E2_single_years + E3_inner_3yr + E4b_break_window) >= 2]
+thr_w[, break_sensitive_b := robust_b & !E4b_break_window]
+thr_w <- merge(thr_w, thr[variant == "E1_main_3yr", .(k, approach, geo, valid_main = valid)], by = c("k", "approach", "geo"))
+
+base_k2 <- merge(thr_w[k == 2, .(approach, geo, robust)], rob[, .(approach, geo, robust_s3 = robust)],
+                 by = c("approach", "geo"))
+check_k2 <- data.table(k2_reproduces_main = all(base_k2$robust == base_k2$robust_s3))
+print(check_k2)
+
+hk2 <- thr_w[k == 2 & robust & !break_sensitive, .(approach, geo)]
+thr_sum <- thr_w[, {
+  aa <- .BY$approach; headline_k2 <- hk2[approach == aa, geo]
+  .(n_above_noise = sum(valid_main), n_robust = sum(robust),
+                     n_headline = sum(robust & !break_sensitive),
+                     headline_geos = paste(sort(geo[robust & !break_sensitive]), collapse = ","),
+                     break_sensitive_geos = paste(sort(geo[break_sensitive]), collapse = ","),
+                     kept_from_main = sum(geo[robust & !break_sensitive] %in% headline_k2),
+                     lost_vs_main = paste(sort(setdiff(headline_k2, geo[robust & !break_sensitive])), collapse = ","),
+                     added_vs_main = paste(sort(setdiff(geo[robust & !break_sensitive], headline_k2)), collapse = ","))
+}, by = .(k, approach)][order(approach, k)]
+brk_win <- thr_w[k == 2, .(approach, geo, E4_break_adjusted, E4b_break_window, robust, break_sensitive,
+                           robust_b, break_sensitive_b)][robust | robust_b]
+print(thr_sum[, .(k, approach, n_robust, n_headline, lost_vs_main, added_vs_main)])
+
+floor_cy <- rbindlist(lapply(c("S1_covid_testing_in_HC4", "S2_covid_testing_outside"), function(sc)
+  rbindlist(lapply(geos1, function(g) rbindlist(lapply(t0:t1, function(y) {
+    m <- mats[[paste(g, y, sep = "_")]]; tot_m <- sum(m)
+    m[, "HC1_2"] <- m[, "HC1_2"] - cov_mat(g, y, "HCCOV1")
+    m[, "HC5"]   <- m[, "HC5"]   - cov_mat(g, y, "HCCOV4")
+    if (sc == "S1_covid_testing_in_HC4") m[, "HC4"] <- m[, "HC4"] - cov_mat(g, y, "HCCOV2")
+    neg <- which(m < 0, arr.ind = TRUE)
+    data.table(scenario = sc, geo = g, time = y, n_cells = nrow(neg),
+               floored_mio = if (nrow(neg)) -sum(m[m < 0]) else 0, table_mio = tot_m,
+               cells = if (nrow(neg)) paste(rownames(m)[neg[, 1]], colnames(m)[neg[, 2]], sep = "-", collapse = ";") else "")
+  }))))))
+floor_cy[, floored_share := floored_mio / table_mio]
+floor_sum <- floor_cy[, .(n_cells = sum(n_cells), n_country_years = sum(n_cells > 0),
+                          countries = paste(sort(unique(geo[n_cells > 0])), collapse = ","),
+                          max_floored_share = max(floored_share), mean_share_affected = mean(floored_share[n_cells > 0])),
+                      by = scenario]
+print(floor_sum)
+
+vol <- rbindlist(lapply(names(mats), function(k) {
+  m <- mats[[k]]
+  data.table(geo = substr(k, 1, 2), time = as.integer(substr(k, 4, 7)),
+             vol_share = sum(m["HF2", ]) / sum(m),
+             vol_of_private = sum(m["HF2", ]) / sum(m[c("HF2", "HF3"), ]))
+}))
+vol_sum <- vol[, .(vol_share_pct = 100 * mean(vol_share), vol_of_private_pct = 100 * mean(vol_of_private, na.rm = TRUE)),
+               by = geo][order(-vol_share_pct)]
+
+fill_cap <- 25
+cls <- merge(rob[approach == "Z1_amalgamation", .(geo, robust, E4_break_adjusted, valid_main, H_main)],
+             off3[approach == "Z1_amalgamation" & payer == "PRIV", .(geo, kappa = cancelled_share)], by = "geo")
+cls[, group := fifelse(!valid_main, "Below noise",
+               fifelse(robust & !E4_break_adjusted, "Break-sensitive",
+               fifelse(robust & kappa >= 0.5, "Offsetting",
+               fifelse(robust, "Function-specific", "Common"))))]
+grp_lev <- c("Offsetting", "Function-specific", "Break-sensitive", "Common", "Below noise")
+f2 <- merge(cells3[approach == "Z1_amalgamation" & payer == "PRIV", .(geo, func, change_pp)], cls, by = "geo")
+f2[, `:=`(country = cname[geo], group = factor(group, levels = grp_lev),
+          func = factor(fn_lab[func], levels = c("curative", "long-term care", "ancillary", "medical goods"),
+                        labels = c("Curative and\nrehabilitative", "Long-term\ncare", "Ancillary\nservices", "Medical\ngoods")))]
+f2[, country := factor(country, levels = rev(unique(cls[order(factor(group, levels = grp_lev), -H_main), cname[geo]])))]
+f2[, fill_v := pmax(pmin(change_pp, fill_cap), -fill_cap)]
+f2[, lab := sprintf("%.1f", fifelse(abs(change_pp) < 0.05, 0, change_pp))]
+p5 <- ggplot(f2, aes(x = func, y = country, fill = fill_v)) +
+  geom_tile(colour = "white", linewidth = 0.4) +
+  geom_text(aes(label = lab), size = 3) +
+  facet_grid(group ~ ., scales = "free_y", space = "free_y", switch = "y") +
+  scale_fill_gradient2(low = "#2166ac", mid = "white", high = "#b2182b", midpoint = 0,
+                       limits = c(-fill_cap, fill_cap), breaks = c(-fill_cap, -10, 0, 10, fill_cap),
+                       labels = c("\u2264 -25", "-10", "0", "10", "\u2265 25"),
+                       name = "Change in private share (percentage points)") +
+  guides(fill = guide_colourbar(barwidth = unit(9, "cm"), barheight = unit(0.35, "cm"),
+                                title.position = "top", title.hjust = 0.5)) +
+  scale_x_discrete(position = "top") +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 10) +
+  theme(strip.placement = "outside", strip.text.y.left = element_text(angle = 0, face = "bold", hjust = 1),
+        panel.grid = element_blank(), legend.position = "bottom",
+        axis.text.x.top = element_text(margin = margin(b = 6)),
+        legend.title = element_text(margin = margin(b = 6)),
+        legend.text = element_text(margin = margin(t = 4)),
+        legend.margin = margin(t = 10))
+save_fig(p5, "fig2_private_share_by_function", w = fig_w, h = 8.8)
+
+readme5 <- data.table(
+  sheet = c("che_vs_four", "threshold_summary", "threshold_country", "check_k2", "break_window",
+            "covid_floor_summary", "covid_floor_cy", "voluntary_share", "fig2_data"),
+  content = c("Private share change: all current health expenditure vs the four functions (pp)",
+              "Robust / headline countries for noise multipliers 1.5, 2, 2.5, 3",
+              "Classification per country, multiplier and design",
+              "Multiplier 2 must reproduce the main analysis",
+              "Break-adjusted design vs wider break window (break year and the year after)",
+              "COVID-19 adjustment: cells floored at zero, by scenario",
+              "Same, per country-year with the affected cells",
+              "Voluntary schemes: share of four-function and of private spending (2015-2024 mean)",
+              "Data of the figure: private share change by function, with country group"))
+wb5 <- createWorkbook()
+sh5 <- list(README = readme5, che_vs_four = che_cmp[order(-kappa_priv)], threshold_summary = thr_sum,
+            threshold_country = thr_w[order(approach, k, geo)], check_k2 = check_k2, break_window = brk_win,
+            covid_floor_summary = floor_sum, covid_floor_cy = floor_cy[n_cells > 0], voluntary_share = vol_sum,
+            fig2_data = f2[, .(geo, country, group, func, change_pp, H_main, kappa)])
+for (s in names(sh5)) { addWorksheet(wb5, s); writeData(wb5, s, sh5[[s]]) }
+saveWorkbook(wb5, file.path(out_dir, "step06_robustness1.xlsx"), overwrite = TRUE)
+
+# ---------------------------------------------------------------------
+# Step 07  Break-adjusted design, noise levels, averaging, shares by function (Online Resources 2, 7, 8)
+# ---------------------------------------------------------------------
+
+k_grid6 <- c(1.5, 2, 2.5, 3, 4)
+win_a   <- variants3$E1_main_3yr$a; win_b <- variants3$E1_main_3yr$b
+Rk <- function(a, g, y) within_share(tabs[[a]][[paste(g, y, sep = "_")]]$raw)
+
+ch6 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  A0 <- raw_of(a, g, win_a); A1 <- raw_of(a, g, win_b); w_main <- w_of(A0, A1)
+  out <- lapply(names(variants3), function(vn) {
+    B0 <- raw_of(a, g, variants3[[vn]]$a); B1 <- raw_of(a, g, variants3[[vn]]$b)
+    data.table(variant = vn, D = list(d_of(B0, B1)), w = list(w_of(B0, B1)))
+  })
+  ys <- t0:(t1 - 1); bset <- brk[geo == g & has_b == TRUE, time]
+  E0 <- tabs[[a]][[paste(g, t0, sep = "_")]]$raw; E1 <- tabs[[a]][[paste(g, t1, sep = "_")]]$raw
+  keep <- ys[!((ys + 1) %in% bset)]
+  D4 <- if (length(keep)) Reduce(`+`, lapply(keep, function(y) Rk(a, g, y + 1) - Rk(a, g, y))) else 0 * d_of(E0, E1)
+  RA <- lapply(t0:t1, function(y) Rk(a, g, y)); names(RA) <- t0:t1
+  jump <- 0 * RA[[1]]; RB <- RA
+  for (y in (t0 + 1):t1) {
+    if (y %in% bset) jump <- jump + (RA[[as.character(y)]] - RA[[as.character(y - 1)]])
+    RB[[as.character(y)]] <- RA[[as.character(y)]] - jump
+  }
+  mean_R <- function(L, yy) Reduce(`+`, L[as.character(yy)]) / length(yy)
+  D4c <- tryCatch(mean_R(RB, win_b) - mean_R(RB, win_a), error = function(e) NULL)
+  if (is.null(D4c)) {
+    S0 <- 0 * RA[[1]]; S1 <- S0; cum <- 0 * RA[[1]]
+    for (y in t0:t1) {
+      if (y > t0 && y %in% bset) cum <- cum + RA[[as.character(y)]] - RA[[as.character(y - 1)]]
+      if (y %in% win_a) S0 <- S0 + (RA[[as.character(y)]] - cum) / length(win_a)
+      if (y %in% win_b) S1 <- S1 + (RA[[as.character(y)]] - cum) / length(win_b)
+    }
+    D4c <- S1 - S0
+  }
+  D1m <- mean_R(RA, win_b) - mean_R(RA, win_a)
+  L0 <- Reduce(`+`, mats[paste(g, win_a, sep = "_")]); L1 <- Reduce(`+`, mats[paste(g, win_b, sep = "_")])
+  if (a == "Z1_amalgamation") {
+    L0 <- rbind(PUB = L0["HF1", ], PRIV = colSums(L0[c("HF2", "HF3"), ])); L1 <- rbind(PUB = L1["HF1", ], PRIV = colSums(L1[c("HF2", "HF3"), ]))
+  }
+  P0 <- L0 / sum(L0); P1 <- L1 / sum(L1)
+  rbind(rbindlist(out),
+        data.table(variant = "E4_break_adjusted", D = list(D4), w = list(w_of(E0, E1))),
+        data.table(variant = "E4c_break_adjusted_3yr", D = list(D4c), w = list(w_main)),
+        data.table(variant = "E1m_mean_within_shares", D = list(D1m), w = list(w_main)),
+        data.table(variant = "E1L_pooled_levels", D = list(d_of(P0, P1)), w = list(w_of(P0, P1))))[
+          , `:=`(approach = a, geo = g)]
+}))))
+
+nz6 <- ann[, .(nz_tot_all = median(het + com), nz_het_all = median(het),
+               nz_tot_nb = median((het + com)[!has_b]), nz_het_nb = median(het[!has_b])), by = .(approach, geo)]
+chk_nz <- merge(nz6, noise_med[, .(approach, geo, nz_tot_arith, nz_het_arith)], by = c("approach", "geo"))
+check_noise <- data.table(noise_reproduces_main = isTRUE(all.equal(chk_nz$nz_tot_all, chk_nz$nz_tot_arith)) &&
+                            isTRUE(all.equal(chk_nz$nz_het_all, chk_nz$nz_het_arith)))
+print(check_noise)
+
+classify6 <- function(k, nz_type) {
+  r <- ch6[, {
+    aa <- .BY$approach; gg <- .BY$geo
+    x <- hc_a(D[[1]], w[[1]]); nz <- nz6[approach == aa & geo == gg]
+    nt <- if (nz_type == "all") nz$nz_tot_all else nz$nz_tot_nb
+    nh <- if (nz_type == "all") nz$nz_het_all else nz$nz_het_nb
+    H <- Hr(x[["het"]], x[["com"]]); valid <- (x[["het"]] + x[["com"]]) / nt >= k
+    .(H = H, het = x[["het"]], com = x[["com"]], valid = valid,
+      hidden = valid && isTRUE(H > h_cut) && x[["het"]] / nh >= k)
+  }, by = .(approach, geo, variant)]
+  r[, `:=`(k = k, noise = nz_type)]; r
+}
+cl6 <- rbindlist(c(lapply(k_grid6, classify6, nz_type = "all"), list(classify6(2, "nobreak"))))
+fl6 <- dcast(cl6, k + noise + approach + geo ~ variant, value.var = "hidden")
+fl6 <- merge(fl6, cl6[variant == "E1_main_3yr", .(k, noise, approach, geo, valid_main = valid, H_main = H)],
+             by = c("k", "noise", "approach", "geo"))
+rules <- list(old = "E4_break_adjusted", new = "E4c_break_adjusted_3yr")
+fl6 <- rbindlist(lapply(names(rules), function(rn) {
+  x <- copy(fl6); b <- x[[rules[[rn]]]]
+  x[, `:=`(rule = rn, robust = E1_main_3yr & (E2_single_years + E3_inner_3yr + b) >= 2)]
+  x[, `:=`(break_sensitive = robust & !b, headline = robust & b)]
+  x
+}))
+
+ref_old <- fl6[k == 2 & noise == "all" & rule == "old", .(approach, geo, robust_ref = robust, headline_ref = headline)]
+chk_old <- merge(ref_old, rob[, .(approach, geo, robust)], by = c("approach", "geo"))
+check_rule <- data.table(old_rule_reproduces_main = all(chk_old$robust_ref == chk_old$robust))
+print(check_rule)
+
+base_head <- ref_old[headline_ref == TRUE, .(approach, geo)]
+rule_sum <- fl6[, {
+  aa <- .BY$approach; b <- base_head[approach == aa, geo]; h <- geo[headline]
+  .(n_above_noise = sum(valid_main), n_robust = sum(robust), n_headline = sum(headline),
+    headline_geos = paste(sort(h), collapse = ","),
+    break_sensitive_geos = paste(sort(geo[break_sensitive]), collapse = ","),
+    lost_vs_main = paste(sort(setdiff(b, h)), collapse = ","), added_vs_main = paste(sort(setdiff(h, b)), collapse = ","))
+}, by = .(rule, noise, k, approach)][order(approach, rule, noise, k)]
+print(rule_sum[approach == "Z1_amalgamation", .(rule, noise, k, n_robust, n_headline, lost_vs_main, added_vs_main)])
+
+h_wide <- dcast(cl6[k == 2 & noise == "all"], approach + geo ~ variant, value.var = "H")
+avg_chk <- cl6[k == 2 & noise == "all" & variant %in% c("E1_main_3yr", "E1m_mean_within_shares", "E1L_pooled_levels")]
+avg_chk <- dcast(avg_chk, approach + geo ~ variant, value.var = c("H", "hidden"))
+avg_sum <- avg_chk[, .(n = .N,
+                       same_class_within = sum(hidden_E1_main_3yr == hidden_E1m_mean_within_shares),
+                       same_class_levels = sum(hidden_E1_main_3yr == hidden_E1L_pooled_levels),
+                       max_abs_dH_within = max(abs(H_E1_main_3yr - H_E1m_mean_within_shares)),
+                       max_abs_dH_levels = max(abs(H_E1_main_3yr - H_E1L_pooled_levels)),
+                       rho_levels = suppressWarnings(cor(H_E1_main_3yr, H_E1L_pooled_levels, method = "spearman"))),
+                   by = approach]
+print(avg_sum)
+
+lev6 <- rbindlist(lapply(geos1, function(g) {
+  r0 <- within_share(raw_of("Z1_amalgamation", g, win_a)); r1 <- within_share(raw_of("Z1_amalgamation", g, win_b))
+  data.table(geo = g, func = colnames(r0), priv_0 = 100 * r0["PRIV", ], priv_1 = 100 * r1["PRIV", ])
+}))
+lev6[, change_pp := priv_1 - priv_0]
+lev6_w <- dcast(lev6, geo ~ func, value.var = c("priv_0", "priv_1"))
+
+readme6 <- data.table(
+  sheet = c("checks", "rule_summary", "country_flags", "H_by_design", "averaging_summary", "averaging_country",
+            "noise_levels", "private_levels", "private_levels_wide"),
+  content = c("Internal checks (must be TRUE)",
+              "Robust / headline countries: old vs new break rule, noise with / without break years, factors 1.5-4",
+              "Classification per country, design, factor, noise and rule",
+              "H of every design (factor 2, main noise)",
+              "Mean of annual shares (main) vs mean of within shares vs pooled levels",
+              "Same, per country",
+              "Typical year-to-year change with and without break-year changes",
+              "Private share by function, 2015-2017 and 2022-2024 (two-payer table, %)",
+              "Same, wide format"))
+wb6 <- createWorkbook()
+sh6 <- list(README = readme6, checks = cbind(check_noise, check_rule), rule_summary = rule_sum,
+            country_flags = fl6[order(rule, noise, k, approach, -H_main)], H_by_design = h_wide,
+            averaging_summary = avg_sum, averaging_country = avg_chk, noise_levels = nz6,
+            private_levels = lev6, private_levels_wide = lev6_w)
+for (s in names(sh6)) { addWorksheet(wb6, s); writeData(wb6, s, sh6[[s]]) }
+saveWorkbook(wb6, file.path(out_dir, "step07_robustness2.xlsx"), overwrite = TRUE)
+
+# ---------------------------------------------------------------------
+# Step 08  Classification rule, permutation, 2021 change, jumps, functions (Online Resources 2, 4-11)
+# ---------------------------------------------------------------------
+
+n_perm  <- 999
+set.seed(20261206)
+win_main <- list(a = 2015:2017, b = 2022:2024, a2 = 2015, b2 = 2024, a3 = 2016:2018, b3 = 2021:2023)
+reg_year <- 2021L
+jump_fac <- 5
+
+brk_all <- cell_all[icha11_hf %in% s1_hf & icha11_hc %in% s1_hc,
+                    .(has_b = any(grepl("b", flags))), by = .(geo, time)]
+bset_of <- function(g) brk_all[geo == g & has_b == TRUE, time]
+mean_p <- function(P, yy) {
+  yy <- intersect(as.character(yy), names(P)); if (!length(yy)) return(NULL)
+  Reduce(`+`, P[yy]) / length(yy)
+}
+ch_main <- function(P, ya, yb) {
+  A0 <- mean_p(P, ya); A1 <- mean_p(P, yb); if (is.null(A0) || is.null(A1)) return(NULL)
+  list(D = d_of(A0, A1), w = w_of(A0, A1))
+}
+ch_brk3 <- function(P, ya, yb, bset) {
+  yrs <- sort(as.integer(names(P))); R <- lapply(P, within_share)
+  jump <- 0 * R[[1]]; RB <- R
+  for (y in yrs[-1]) {
+    if (y %in% bset && (y - 1) %in% yrs) jump <- jump + R[[as.character(y)]] - R[[as.character(y - 1)]]
+    RB[[as.character(y)]] <- R[[as.character(y)]] - jump
+  }
+  m <- function(yy) { yy <- intersect(as.character(yy), names(RB)); if (!length(yy)) return(NULL); Reduce(`+`, RB[yy]) / length(yy) }
+  B0 <- m(ya); B1 <- m(yb); A0 <- mean_p(P, ya); A1 <- mean_p(P, yb)
+  if (is.null(B0) || is.null(B1)) return(NULL)
+  list(D = B1 - B0, w = w_of(A0, A1))
+}
+noise_of <- function(P) {
+  yrs <- sort(as.integer(names(P))); pr <- yrs[-1][diff(yrs) == 1]
+  if (!length(pr)) return(list(tot = NA_real_, het = NA_real_))
+  x <- vapply(pr, function(y) {
+    A0 <- P[[as.character(y - 1)]]; A1 <- P[[as.character(y)]]; h <- hc_a(d_of(A0, A1), w_of(A0, A1))
+    c(h[["het"]], h[["com"]])
+  }, numeric(2))
+  list(tot = median(x[1, ] + x[2, ]), het = median(x[1, ]))
+}
+cls1 <- function(ch, nz, k = sn_cut) {
+  if (is.null(ch) || is.na(nz$tot)) return(data.table(H = NA_real_, F_pp = NA_real_, C_pp = NA_real_, valid = NA, hidden = NA))
+  x <- hc_a(ch$D, ch$w); H <- Hr(x[["het"]], x[["com"]])
+  valid <- (x[["het"]] + x[["com"]]) / nz$tot >= k
+  data.table(H = H, F_pp = 100 * sqrt(x[["het"]]), C_pp = 100 * sqrt(x[["com"]]), valid = valid,
+             hidden = valid && isTRUE(H > h_cut) && x[["het"]] / nz$het >= k)
+}
+classify_P <- function(P, bset, W = win_main, nz = NULL, k = sn_cut) {
+  if (is.null(nz)) nz <- noise_of(P)
+  e1 <- cls1(ch_main(P, W$a, W$b), nz, k); e2 <- cls1(ch_main(P, W$a2, W$b2), nz, k)
+  e3 <- cls1(ch_main(P, W$a3, W$b3), nz, k); e4 <- cls1(ch_brk3(P, W$a, W$b, bset), nz, k)
+  ok <- function(x) isTRUE(x$hidden)
+  rb <- ok(e1) && (ok(e2) + ok(e3) + ok(e4)) >= 2
+  data.table(H = e1$H, F_pp = e1$F_pp, C_pp = e1$C_pp, valid = e1$valid, E1 = ok(e1), E2 = ok(e2), E3 = ok(e3), E4c = ok(e4),
+             robust = rb, break_sensitive = rb && !ok(e4), headline = rb && ok(e4))
+}
+P_of <- function(a, g, yrs = t0:t1) {
+  keys <- paste(g, yrs, sep = "_"); have <- keys %in% names(tabs[[a]])
+  P <- lapply(keys[have], function(k) tabs[[a]][[k]]$raw); names(P) <- yrs[have]
+  miss <- yrs[!have]
+  for (y in miss) {
+    d <- t3[geo == g & time == y]
+    if (nrow(d) == length(s1_hf) * length(s1_hc)) P[[as.character(y)]] <- prep_tab(to_mat(d), a)$raw
+  }
+  P[order(as.integer(names(P)))]
+}
+
+base7 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g)
+  cbind(data.table(approach = a, geo = g), classify_P(P_of(a, g), bset_of(g)))))))
+exp_head <- c("BA", "BE", "CH", "DK", "EE", "EL", "HU", "IT", "LI", "LT", "MT")
+check7 <- data.table(
+  headline_two_payers_reproduced = setequal(base7[approach == "Z1_amalgamation" & headline == TRUE, geo], exp_head),
+  break_sensitive_NL_reproduced  = identical(base7[approach == "Z1_amalgamation" & break_sensitive == TRUE, geo], "NL"),
+  E1_matches_main = all(merge(base7[, .(approach, geo, E1)], rob[, .(approach, geo, E1_main_3yr)])[, E1 == E1_main_3yr]))
+print(check7)
+
+perm_one <- function(P) {
+  o <- sample(length(P)); A0 <- Reduce(`+`, P[o[1:3]]) / 3; A1 <- Reduce(`+`, P[o[(length(P) - 2):length(P)]]) / 3
+  x <- hc_a(d_of(A0, A1), w_of(A0, A1)); c(T = x[["het"]] + x[["com"]], F = x[["het"]])
+}
+perm7 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  P <- P_of(a, g); ch <- ch_main(P, win_main$a, win_main$b); x <- hc_a(ch$D, ch$w)
+  sims <- tryCatch(t(replicate(n_perm, perm_one(P))),
+                   error = function(e) {
+                     m <- matrix(NA_real_, n_perm, 2, dimnames = list(NULL, c("T", "F")))
+                     for (i in seq_len(n_perm)) m[i, ] <- perm_one(P); m })
+  T_obs <- x[["het"]] + x[["com"]]; F_obs <- x[["het"]]
+  data.table(approach = a, geo = g, T_obs = T_obs, F_obs = F_obs, H_obs = Hr(F_obs, x[["com"]]),
+             p_T = (1 + sum(sims[, "T"] >= T_obs)) / (n_perm + 1), p_F = (1 + sum(sims[, "F"] >= F_obs)) / (n_perm + 1),
+             T_perm_q95 = unname(quantile(sims[, "T"], 0.95)), F_perm_q95 = unname(quantile(sims[, "F"], 0.95)),
+             T_ratio_to_noise = T_obs / noise_med[approach == a & geo == g, nz_tot_arith])
+}))))
+perm7 <- merge(perm7, base7[, .(approach, geo, robust, headline)], by = c("approach", "geo"))
+perm_sum <- perm7[, .(n = .N, n_pT_05 = sum(p_T <= 0.05), n_pF_05 = sum(p_F <= 0.05),
+                      headline_n = sum(headline), headline_pF_05 = sum(headline & p_F <= 0.05),
+                      headline_not_sig = paste(sort(geo[headline & p_F > 0.05]), collapse = ",")), by = approach]
+print(perm_sum)
+
+reg7 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  P <- P_of(a, g); nz <- noise_of(P); b <- bset_of(g)
+  rows <- list(
+    main             = cls1(ch_main(P, win_main$a, win_main$b), nz),
+    break_2021_all   = cls1(ch_brk3(P, win_main$a, win_main$b, union(b, reg_year)), nz),
+    w2017_19_vs_2023_24 = cls1(ch_main(P, 2017:2019, 2023:2024), nz),
+    pre_2015_17_vs_2018_20 = cls1(ch_main(P, 2015:2017, 2018:2020), nz),
+    post_2021_22_vs_2023_24 = cls1(ch_main(P, 2021:2022, 2023:2024), nz))
+  rbindlist(lapply(names(rows), function(n) cbind(data.table(approach = a, geo = g, design = n), rows[[n]])))
+}))))
+reg_sum <- reg7[, {
+  aa <- .BY$approach; hb <- base7[approach == aa & headline == TRUE, geo]
+  .(n_valid = sum(valid, na.rm = TRUE), n_hidden = sum(hidden, na.rm = TRUE),
+    hidden_geos = paste(sort(geo[hidden %in% TRUE]), collapse = ","), headline_kept = sum(geo[hidden %in% TRUE] %in% hb))
+}, by = .(approach, design)]
+print(reg_sum[approach == "Z1_amalgamation"])
+reg_rule <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g)
+  cbind(data.table(approach = a, geo = g), classify_P(P_of(a, g), union(bset_of(g), reg_year)))))))
+reg_rule_sum <- reg_rule[, .(n_headline = sum(headline), headline_geos = paste(sort(geo[headline]), collapse = ","),
+                             break_sensitive_geos = paste(sort(geo[break_sensitive]), collapse = ",")), by = approach]
+print(reg_rule_sum)
+
+scen7 <- c("S0_none", "S1_covid_testing_in_HC4", "S2_covid_testing_outside", "S3_drop_HC4")
+P_scen <- function(a, g, scen, mode = "floor") {
+  P <- list()
+  for (y in t0:t1) {
+    m <- mats[[paste(g, y, sep = "_")]]
+    if (scen %in% scen7[2:3]) {
+      m[, "HC1_2"] <- m[, "HC1_2"] - cov_mat(g, y, "HCCOV1"); m[, "HC5"] <- m[, "HC5"] - cov_mat(g, y, "HCCOV4")
+      if (scen == scen7[2]) m[, "HC4"] <- m[, "HC4"] - cov_mat(g, y, "HCCOV2")
+      if (any(m < 0)) { if (mode == "drop") next else m[m < 0] <- 0 }
+    }
+    if (scen == "S3_drop_HC4") m <- m[, colnames(m) != "HC4", drop = FALSE]
+    p <- if (a == "Z1_amalgamation") rbind(PUB = m["HF1", ], PRIV = colSums(m[c("HF2", "HF3"), , drop = FALSE])) else m
+    P[[as.character(y)]] <- p / sum(p)
+  }
+  P
+}
+cov7 <- rbindlist(lapply(c("floor", "drop"), function(md) rbindlist(lapply(scen7, function(sc)
+  rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g)
+    cbind(data.table(mode = md, scenario = sc, approach = a, geo = g), classify_P(P_scen(a, g, sc, md), bset_of(g)))))))))))
+cov7 <- cov7[!(mode == "drop" & scenario %in% c("S0_none", "S3_drop_HC4"))]
+cov_sum <- cov7[, {
+  aa <- .BY$approach; b <- base7[approach == aa & headline == TRUE, geo]; h <- geo[headline]
+  .(n_robust = sum(robust), n_headline = sum(headline), headline_geos = paste(sort(h), collapse = ","),
+    break_sensitive_geos = paste(sort(geo[break_sensitive]), collapse = ","),
+    lost = paste(sort(setdiff(b, h)), collapse = ","), added = paste(sort(setdiff(h, b)), collapse = ","))
+}, by = .(mode, scenario, approach)]
+covrep <- unique(cov[!is.na(x), geo])
+cov_sum20 <- cov7[geo %in% covrep, .(n_headline_20 = sum(headline)), by = .(mode, scenario, approach)]
+cov_sum <- merge(cov_sum, cov_sum20, by = c("mode", "scenario", "approach"))
+print(cov_sum[approach == "Z1_amalgamation"])
+
+extra <- list(BG = list(yrs = 2015:2024, W = win_main),
+              FI = list(yrs = 2015:2020, W = list(a = 2015:2016, b = 2019:2020, a2 = 2015, b2 = 2020, a3 = 2016:2017, b3 = 2018:2019)),
+              UK = list(yrs = 2015:2019, W = list(a = 2015:2016, b = 2018:2019, a2 = 2015, b2 = 2019, a3 = 2016, b3 = 2018)))
+ext7 <- rbindlist(lapply(names(extra), function(g) rbindlist(fill = TRUE, l = lapply(approaches, function(a) {
+  P <- P_of(a, g, extra[[g]]$yrs)
+  if (length(P) < 4) return(data.table(approach = a, geo = g, years = paste(names(P), collapse = ","), note = "too few complete years"))
+  cbind(data.table(approach = a, geo = g, years = paste(names(P), collapse = ","), note = ""),
+        classify_P(P, bset_of(g), extra[[g]]$W),
+        off = { ch <- ch_main(P, extra[[g]]$W$a, extra[[g]]$W$b); pr <- nrow(ch$D)
+                kp <- abs(sum(ch$w * ch$D[pr, ])) / sum(ch$w * abs(ch$D[pr, ])); 1 - kp })
+}))), fill = TRUE)
+setnames(ext7, "off", "kappa_last_row", skip_absent = TRUE)
+print(ext7)
+
+scr7 <- ann[, { md <- median(het); s <- sum(het)
+  .(year = year, het = het, ratio_to_median = het / md, share_of_sum = het / s, has_b = has_b)
+}, by = .(approach, geo)]
+scr7[, jump := ratio_to_median > jump_fac & share_of_sum > 0.5]
+jumps <- scr7[jump == TRUE][order(approach, geo)]
+scr_rule <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  jy <- jumps[approach == a & geo == g, year]
+  cbind(data.table(approach = a, geo = g, jump_years = paste(jy, collapse = ",")),
+        classify_P(P_of(a, g), union(bset_of(g), jy)))
+}))))
+scr_sum <- scr_rule[, .(n_headline = sum(headline), headline_geos = paste(sort(geo[headline]), collapse = ","),
+                        break_sensitive_geos = paste(sort(geo[break_sensitive]), collapse = ",")), by = approach]
+print(jumps[approach == "Z1_amalgamation", .(geo, year, ratio_to_median = round(ratio_to_median, 1), share_of_sum = round(share_of_sum, 2), has_b)])
+print(scr_sum)
+
+merge_cols <- function(P, pair) lapply(P, function(p) {
+  q <- p[, setdiff(colnames(p), pair), drop = FALSE]; cbind(q, MERGED = rowSums(p[, pair, drop = FALSE]))
+})
+pairs7 <- combn(s1_hc, 2, simplify = FALSE)
+fun3 <- rbindlist(lapply(pairs7, function(pr) rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g)
+  cbind(data.table(merged = paste(pr, collapse = "+"), approach = a, geo = g),
+        classify_P(merge_cols(P_of(a, g), pr), bset_of(g)))))))))
+fun3_sum <- fun3[, .(n_headline = sum(headline), headline_geos = paste(sort(geo[headline]), collapse = ",")), by = .(merged, approach)]
+hc5 <- c(s1_hc, "HC6")
+c5 <- cell_all[icha11_hf %in% s1_hf & icha11_hc %in% hc5 & geo %in% geos1 & time %between% c(t0, t1),
+               .(geo, time, hf = icha11_hf, hc = icha11_hc, x = values)]
+c5[x < 0, x := NA_real_]
+P5_of <- function(a, g) {
+  P <- list()
+  for (y in t0:t1) {
+    d <- c5[geo == g & time == y & !is.na(x)]
+    if (nrow(d) < length(s1_hf) * length(hc5)) next
+    m <- matrix(0, length(s1_hf), length(hc5), dimnames = list(s1_hf, hc5)); m[cbind(match(d$hf, s1_hf), match(d$hc, hc5))] <- d$x
+    p <- if (a == "Z1_amalgamation") rbind(PUB = m["HF1", ], PRIV = colSums(m[c("HF2", "HF3"), ])) else m
+    P[[as.character(y)]] <- p / sum(p)
+  }
+  P
+}
+fun5 <- rbindlist(lapply(approaches, function(a) rbindlist(fill = TRUE, l = lapply(geos1, function(g) {
+  P <- P5_of(a, g)
+  if (length(P) < length(t0:t1)) return(data.table(approach = a, geo = g, n_years = length(P), note = "incomplete with HC6"))
+  cbind(data.table(approach = a, geo = g, n_years = length(P), note = ""), classify_P(P, bset_of(g)))
+}))), fill = TRUE)
+fun5_sum <- fun5[note == "", .(n_countries = .N, n_headline = sum(headline), headline_geos = paste(sort(geo[headline]), collapse = ",")), by = approach]
+print(fun3_sum[approach == "Z1_amalgamation"]); print(fun5_sum)
+
+lev7 <- rbindlist(lapply(geos1, function(g) rbindlist(lapply(s1_hc, function(f) {
+  v <- function(yy) mean(sapply(yy, function(y) { m <- mats[[paste(g, y, sep = "_")]]; c(sum(m[c("HF2", "HF3"), f]), sum(m[, f])) })[1, ])
+  tt <- function(yy) mean(sapply(yy, function(y) sum(mats[[paste(g, y, sep = "_")]][, f])))
+  data.table(geo = g, func = f, priv_0 = v(win_main$a), priv_1 = v(win_main$b), total_0 = tt(win_main$a), total_1 = tt(win_main$b))
+}))))
+lev7[, `:=`(priv_growth_pct = 100 * (priv_1 / priv_0 - 1), total_growth_pct = 100 * (total_1 / total_0 - 1))]
+lev7[, private_level_fell := priv_1 < priv_0]
+
+prof7 <- ann[approach == "Z1_amalgamation", .(mean_het = mean(het), median_het = median(het),
+                                               mean_het_excl_CY_NL = mean(het[!geo %in% c("CY", "NL")]),
+                                               median_het_excl_CY_NL = median(het[!geo %in% c("CY", "NL")])), by = year][order(year)]
+
+lr7 <- rbindlist(lapply(c(0.5, 0.65, 0.8), function(f) rbindlist(lapply(geos1, function(g) {
+  P <- P_of("Z1_amalgamation", g)
+  G <- lapply(P, mult_repl, f = f)
+  gm <- function(yy) { L <- Reduce(`+`, lapply(G[as.character(yy)], log)) / length(yy); m <- exp(L); m / sum(m) }
+  A0 <- mean_p(P, win_main$a); A1 <- mean_p(P, win_main$b)
+  x <- hid(A0, A1, gm(win_main$a), gm(win_main$b))
+  data.table(factor = f, geo = g, H_arith = Hr(x[["het_arith"]], x[["com_arith"]]), H_logw = Hr(x[["het_logw"]], x[["com_logw"]]))
+}))))
+lr_sum <- lr7[, .(rho_arith_logw = suppressWarnings(cor(H_arith, H_logw, method = "spearman"))), by = factor]
+lr_w <- dcast(lr7, geo ~ factor, value.var = "H_logw"); setnames(lr_w, c("geo", "H_logw_0.5", "H_logw_0.65", "H_logw_0.8"))
+lr_sum[, max_abs_diff_vs_065 := c(max(abs(lr_w$`H_logw_0.5` - lr_w$`H_logw_0.65`)), 0, max(abs(lr_w$`H_logw_0.8` - lr_w$`H_logw_0.65`)))]
+print(lr_sum)
+
+tab2 <- merge(base7[approach == "Z1_amalgamation", .(geo, H, F_pp_combined = F_pp, C_pp_combined = C_pp, headline, break_sensitive, valid)],
+              off3[approach == "Z1_amalgamation" & payer == "PRIV", .(geo, kappa = cancelled_share, gross_pp)], by = "geo")
+tab2[, `:=`(F_pp_one_payer = F_pp_combined / sqrt(2), C_pp_one_payer = C_pp_combined / sqrt(2))]
+tab2[, `:=`(offsetting_k04 = headline & kappa >= 0.4, offsetting_k05 = headline & kappa >= 0.5, offsetting_k06 = headline & kappa >= 0.6,
+            offsetting_k05_gross2 = headline & kappa >= 0.5 & gross_pp >= 2)]
+oop_kappa <- off3[approach == "Z2_replacement" & payer == "HF3", .(geo, kappa_oop = cancelled_share, gross_oop_pp = gross_pp)]
+tab2 <- merge(tab2, oop_kappa, by = "geo")
+print(tab2[headline == TRUE, .(geo, H = round(H, 2), F1 = round(F_pp_one_payer, 1), C1 = round(C_pp_one_payer, 1),
+                               kappa = round(kappa, 2), gross = round(gross_pp, 1), kappa_oop = round(kappa_oop, 2))])
+
+readme7 <- data.table(
+  sheet = c("checks", "baseline", "perm_country", "perm_summary", "regulation_designs", "regulation_summary",
+            "regulation_rule", "covid_country", "covid_summary", "extra_countries", "jump_screen", "jump_rule",
+            "functions3", "functions3_summary", "functions5", "private_levels", "annual_profile", "logratio_factor",
+            "logratio_summary", "table2_one_payer"),
+  content = c("Internal checks (must be TRUE)", "Main classification from the helper functions",
+              "Permutation p-values for T and F (999 permutations)", "Summary of the permutation reference",
+              "Designs around the 2021 regulation change, per country", "Same, summary",
+              "Robustness rule with 2021 as a common break", "COVID-19 scenarios with the three-year break rule",
+              "Same, summary (floor vs drop)", "Bulgaria, Finland, United Kingdom", "Annual F relative to its median",
+              "Robustness rule with detected jumps as breaks", "Two functions merged (three-function tables)", "Same, summary",
+              "Preventive care added (five functions)", "Private and total spending by function (nominal)",
+              "Mean and median annual F, with and without Cyprus and the Netherlands",
+              "H on log-ratios for zero factors 0.5, 0.65, 0.8", "Same, summary",
+              "Table 2 on the one-payer scale, kappa variants, out-of-pocket kappa"))
+wb7 <- createWorkbook()
+sh7 <- list(README = readme7, checks = check7, baseline = base7, perm_country = perm7, perm_summary = perm_sum,
+            regulation_designs = reg7, regulation_summary = reg_sum, regulation_rule = reg_rule, covid_country = cov7,
+            covid_summary = cov_sum, extra_countries = ext7, jump_screen = scr7[order(approach, geo, year)],
+            jump_rule = scr_rule, functions3 = fun3, functions3_summary = fun3_sum, functions5 = fun5,
+            private_levels = lev7, annual_profile = prof7, logratio_factor = lr7, logratio_summary = lr_sum,
+            table2_one_payer = tab2)
+for (s in names(sh7)) { addWorksheet(wb7, s); writeData(wb7, s, sh7[[s]]) }
+saveWorkbook(wb7, file.path(out_dir, "step08_classification.xlsx"), overwrite = TRUE)
+
+# ---------------------------------------------------------------------
+# Step 09  Block permutation reference (Online Resource 7)
+# ---------------------------------------------------------------------
+
+blk_len <- 2L
+
+perms_A <- function(n) {
+  if (n == 1) return(matrix(1L, 1, 1))
+  q <- perms_A(n - 1)
+  do.call(rbind, lapply(seq_len(n), function(i) cbind(i, ifelse(q >= i, q + 1L, q))))
+}
+perms_B <- function(n) {
+  g <- as.matrix(expand.grid(rep(list(seq_len(n)), n)))
+  g[apply(g, 1, function(r) length(unique(r)) == n), , drop = FALSE]
+}
+blk_orders <- tryCatch(perms_A(5L), error = function(e) perms_B(5L))
+stopifnot(nrow(blk_orders) == 120, nrow(unique(blk_orders)) == 120)
+
+blk_one <- function(P, ord) {
+  n <- length(P); blocks <- split(seq_len(n), ceiling(seq_len(n) / blk_len))
+  o <- unlist(blocks[ord], use.names = FALSE)
+  A0 <- Reduce(`+`, P[o[1:3]]) / 3; A1 <- Reduce(`+`, P[o[(n - 2):n]]) / 3
+  x <- hc_a(d_of(A0, A1), w_of(A0, A1)); c(T = x[["het"]] + x[["com"]], F = x[["het"]])
+}
+bp8 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  P <- P_of(a, g)
+  if (length(P) != 10) return(NULL)
+  ch <- ch_main(P, win_main$a, win_main$b); x <- hc_a(ch$D, ch$w)
+  T_obs <- x[["het"]] + x[["com"]]; F_obs <- x[["het"]]
+  sims <- t(apply(blk_orders, 1, function(ord) blk_one(P, ord)))
+  data.table(approach = a, geo = g, n_orders = nrow(sims), T_obs = T_obs, F_obs = F_obs,
+             p_T_block = mean(sims[, "T"] >= T_obs * (1 - 1e-12)),
+             p_F_block = mean(sims[, "F"] >= F_obs * (1 - 1e-12)),
+             F_block_q95 = unname(quantile(sims[, "F"], 0.95)))
+}))))
+
+xl7 <- file.path(out_dir, "step08_classification.xlsx")
+p7 <- as.data.table(read.xlsx(xl7, sheet = "perm_country"))[, .(approach, geo, p_T_year = p_T, p_F_year = p_F, headline)]
+bp8 <- merge(bp8, p7, by = c("approach", "geo"), all.x = TRUE)
+full6 <- c("BA", "CH", "DK", "HU", "LT", "MT"); core8 <- c(full6, "BE", "EL")
+bp8[, group := fifelse(geo %in% full6, "Fully robust", fifelse(geo %in% core8, "Core",
+               fifelse(headline %in% TRUE, "Main rule", "-")))]
+bp_sum <- bp8[, .(n_countries = .N,
+                  headline_n = sum(headline %in% TRUE),
+                  headline_pF_block_05 = sum(headline %in% TRUE & p_F_block <= 0.05),
+                  headline_pF_block_10 = sum(headline %in% TRUE & p_F_block <= 0.10),
+                  headline_not_05 = paste(sort(geo[headline %in% TRUE & p_F_block > 0.05]), collapse = ","),
+                  fully_robust_not_05 = paste(sort(geo[geo %in% full6 & p_F_block > 0.05]), collapse = ","),
+                  spearman_pF_year_block = suppressWarnings(cor(p_F_year, p_F_block, method = "spearman"))), by = approach]
+print(bp8[approach == "Z1_amalgamation", .(geo, group, p_F_year, p_F_block, p_T_block)][order(p_F_block)])
+print(bp_sum)
+
+readme8 <- data.table(sheet = c("block_country", "block_summary"),
+  content = c("Block permutation (5 blocks of 2 years, all 120 orders): p-values for T and F, with the year-by-year permutation",
+              "Summary by table: classified countries with block p(F) <= 0.05 and <= 0.10"))
+wb8 <- createWorkbook()
+sh8 <- list(README = readme8, block_country = bp8[order(approach, p_F_block)], block_summary = bp_sum)
+for (s in names(sh8)) { addWorksheet(wb8, s); writeData(wb8, s, sh8[[s]]) }
+saveWorkbook(wb8, file.path(out_dir, "step09_block_permutation.xlsx"), overwrite = TRUE)
+
+# ---------------------------------------------------------------------
+# Step 10  Soft break adjustment and 2021 break for EU members only (Online Resource 9)
+# ---------------------------------------------------------------------
+
+non_eu <- c("BA", "CH", "LI")
+xl7 <- file.path(out_dir, "step08_classification.xlsx")
+jr7 <- as.data.table(read.xlsx(xl7, sheet = "jump_rule"))
+jump_of <- function(a, g) {
+  v <- jr7[approach == a & geo == g, jump_years]
+  if (!length(v) || is.na(v[1]) || v[1] == "") return(integer(0))
+  as.integer(strsplit(as.character(v[1]), "[,; ]+")[[1]])
+}
+
+ch_brk_soft <- function(P, ya, yb, bset, centre = c("median", "mean")) {
+  centre <- match.arg(centre)
+  yrs <- sort(as.integer(names(P))); R <- lapply(P, within_share)
+  steps <- yrs[-1][diff(yrs) == 1]
+  nb <- setdiff(steps, bset)
+  if (!length(nb)) return(ch_brk3(P, ya, yb, bset))
+  dl <- lapply(nb, function(y) R[[as.character(y)]] - R[[as.character(y - 1)]])
+  arr <- simplify2array(dl)
+  typ <- if (centre == "median") apply(arr, c(1, 2), median) else apply(arr, c(1, 2), mean)
+  jump <- 0 * R[[1]]; RB <- R
+  for (y in yrs[-1]) {
+    if (y %in% bset && (y - 1) %in% yrs) jump <- jump + (R[[as.character(y)]] - R[[as.character(y - 1)]] - typ)
+    RB[[as.character(y)]] <- R[[as.character(y)]] - jump
+  }
+  m <- function(yy) { yy <- intersect(as.character(yy), names(RB)); if (!length(yy)) return(NULL); Reduce(`+`, RB[yy]) / length(yy) }
+  B0 <- m(ya); B1 <- m(yb); A0 <- mean_p(P, ya); A1 <- mean_p(P, yb)
+  if (is.null(B0) || is.null(B1)) return(NULL)
+  list(D = B1 - B0, w = w_of(A0, A1))
+}
+classify_soft <- function(P, bset, centre = "median", W = win_main, k = sn_cut) {
+  nz <- noise_of(P)
+  e1 <- cls1(ch_main(P, W$a, W$b), nz, k); e2 <- cls1(ch_main(P, W$a2, W$b2), nz, k)
+  e3 <- cls1(ch_main(P, W$a3, W$b3), nz, k)
+  e4 <- tryCatch(cls1(ch_brk_soft(P, W$a, W$b, bset, centre), nz, k),
+                 error = function(e) cls1(ch_brk_soft(P, W$a, W$b, bset, "mean"), nz, k))
+  ok <- function(x) isTRUE(x$hidden)
+  rb <- ok(e1) && (ok(e2) + ok(e3) + ok(e4)) >= 2
+  data.table(H = e1$H, H_E4 = e4$H, E1 = ok(e1), E2 = ok(e2), E3 = ok(e3), E4 = ok(e4),
+             robust = rb, break_sensitive = rb && !ok(e4), headline = rb && ok(e4))
+}
+
+bsets <- function(a, g) list(
+  flagged       = bset_of(g),
+  flag_2021_all = union(bset_of(g), 2021L),
+  flag_2021_eu  = if (g %in% non_eu) bset_of(g) else union(bset_of(g), 2021L),
+  flag_jumps    = union(bset_of(g), jump_of(a, g)))
+sb12 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  P <- P_of(a, g); bl <- bsets(a, g)
+  rbindlist(lapply(names(bl), function(v) {
+    hard <- classify_P(P, bl[[v]]); soft <- classify_soft(P, bl[[v]], "median"); softm <- classify_soft(P, bl[[v]], "mean")
+    data.table(approach = a, geo = g, breaks = v, break_years = paste(sort(bl[[v]]), collapse = ","),
+               H = hard$H, H_E4_hard = NA_real_, H_E4_soft = soft$H_E4,
+               class_hard = fifelse(hard$headline, "Robust", fifelse(hard$break_sensitive, "Break-sensitive", "-")),
+               class_soft = fifelse(soft$headline, "Robust", fifelse(soft$break_sensitive, "Break-sensitive", "-")),
+               class_soft_mean = fifelse(softm$headline, "Robust", fifelse(softm$break_sensitive, "Break-sensitive", "-")))
+  }))
+}))))
+sb12[, H_E4_hard := NULL]
+stopifnot(sb12[approach == "Z1_amalgamation" & breaks == "flagged", sum(class_hard == "Robust")] == 11)
+
+sb_sum <- sb12[, .(n_robust_hard = sum(class_hard == "Robust"), n_robust_soft = sum(class_soft == "Robust"),
+                   n_robust_soft_mean = sum(class_soft_mean == "Robust"),
+                   robust_hard = paste(sort(geo[class_hard == "Robust"]), collapse = ","),
+                   robust_soft = paste(sort(geo[class_soft == "Robust"]), collapse = ","),
+                   gained_soft = paste(sort(geo[class_soft == "Robust" & class_hard != "Robust"]), collapse = ","),
+                   lost_soft = paste(sort(geo[class_hard == "Robust" & class_soft != "Robust"]), collapse = ","),
+                   break_sensitive_soft = paste(sort(geo[class_soft == "Break-sensitive"]), collapse = ",")),
+               by = .(approach, breaks)]
+print(sb_sum[approach == "Z1_amalgamation"])
+
+readme12 <- data.table(sheet = c("soft_country", "soft_summary"),
+  content = c("Classification per country with hard (whole break-year change removed) and soft (only the part above the median annual change removed) break adjustment; soft_mean uses the mean instead of the median",
+              "Counts and lists by table and break set (flagged; +2021 all; +2021 EU only; +detected jumps)"))
+wb12 <- createWorkbook()
+sh12 <- list(README = readme12, soft_country = sb12, soft_summary = sb_sum)
+for (s in names(sh12)) { addWorksheet(wb12, s); writeData(wb12, s, sh12[[s]]) }
+saveWorkbook(wb12, file.path(out_dir, "step10_soft_break.xlsx"), overwrite = TRUE)
+
+# ---------------------------------------------------------------------
+# Step 11  Leave-one-year-out, annual shares, function contributions (Online Resources 7, 8, 11)
+# ---------------------------------------------------------------------
+
+pr_row <- function(D) nrow(D)
+kap_of <- function(ch) {
+  r <- ch$D[pr_row(ch$D), ]; g <- sum(ch$w * abs(r)); if (g <= 0) return(NA_real_)
+  1 - abs(sum(ch$w * r)) / g
+}
+scale_fs <- function(a, x) if (a == "Z1_amalgamation") x / sqrt(2) else x
+
+jk_one <- function(a, g, drop = NULL) {
+  P <- P_of(a, g); if (!is.null(drop)) P <- P[names(P) != as.character(drop)]
+  yrs <- as.integer(names(P)); W <- win_main
+  W$a2 <- min(yrs); W$b2 <- max(yrs)
+  cl <- classify_P(P, bset_of(g), W)
+  ch <- ch_main(P, W$a, W$b)
+  data.table(approach = a, geo = g, dropped = if (is.null(drop)) "none" else as.character(drop),
+             H = cl$H, FS_pp = scale_fs(a, cl$F_pp), CC_pp = scale_fs(a, cl$C_pp), kappa = kap_of(ch),
+             headline = cl$headline, break_sensitive = cl$break_sensitive)
+}
+jk13 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g)
+  rbindlist(c(list(jk_one(a, g)), lapply(t0:t1, function(y)
+    tryCatch(jk_one(a, g, y), error = function(e) {
+      message("jackknife failed: ", a, " ", g, " ", y, " - ", conditionMessage(e)); NULL }))))))))
+jk_sum <- jk13[dropped != "none", .(H_min = min(H, na.rm = TRUE), H_max = max(H, na.rm = TRUE),
+                                    FS_min = min(FS_pp, na.rm = TRUE), FS_max = max(FS_pp, na.rm = TRUE),
+                                    kappa_min = min(kappa, na.rm = TRUE), kappa_max = max(kappa, na.rm = TRUE),
+                                    n_headline = sum(headline %in% TRUE), n_runs = .N,
+                                    years_lost = paste(dropped[!(headline %in% TRUE)], collapse = ",")),
+               by = .(approach, geo)]
+jk_sum <- merge(jk13[dropped == "none", .(approach, geo, H, FS_pp, kappa, headline)], jk_sum, by = c("approach", "geo"))
+print(jk_sum[approach == "Z1_amalgamation"][order(-headline, -n_headline)])
+
+ann13 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  P <- P_of(a, g)
+  rbindlist(lapply(names(P), function(y) {
+    M <- P[[y]]; R <- within_share(M); w <- colSums(M)
+    data.table(approach = a, geo = g, year = as.integer(y), func = s1_hc,
+               private_share_pct = 100 * R[nrow(R), ], weight_pct = 100 * w)
+  }))
+}))))
+print(dcast(ann13[approach == "Z1_amalgamation" & geo == "LT"], year ~ func, value.var = "private_share_pct"))
+
+fc13 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  ch <- ch_main(P_of(a, g), win_main$a, win_main$b); D <- ch$D; w <- ch$w
+  cm <- as.vector(D %*% w); part <- w * colSums((D - cm)^2)
+  data.table(approach = a, geo = g, func = s1_hc, weight_pct = 100 * w, share_of_F = part / sum(part))
+}))))
+drop_fun <- function(P, j) lapply(P, function(M) { M2 <- M[, -j, drop = FALSE]; M2 / sum(M2) })
+lofo13 <- rbindlist(lapply(approaches, function(a) rbindlist(lapply(geos1, function(g) {
+  P <- P_of(a, g)
+  rbindlist(lapply(seq_along(s1_hc), function(j) {
+    cl <- tryCatch(classify_P(drop_fun(P, j), bset_of(g)), error = function(e) NULL)
+    if (is.null(cl)) return(NULL)
+    data.table(approach = a, geo = g, dropped_function = s1_hc[j], H = cl$H,
+               class = fifelse(cl$headline, "Robust", fifelse(cl$break_sensitive, "Break-sensitive", "-")))
+  }))
+}))))
+lofo_sum <- lofo13[, .(n_robust = sum(class == "Robust"), robust = paste(sort(geo[class == "Robust"]), collapse = ",")),
+                   by = .(approach, dropped_function)]
+print(lofo_sum)
+
+fl13 <- cell_all[icha11_hf %in% s1_hf & icha11_hc %in% s1_hc & geo %in% geos1 & time %in% t0:t1,
+                 .(n_cells = .N, n_prov = sum(grepl("p", flags), na.rm = TRUE), n_est = sum(grepl("e", flags), na.rm = TRUE)),
+                 by = .(geo, time)]
+fl_sum <- fl13[, .(years_prov = paste(time[n_prov > 0], collapse = ","), years_est = paste(time[n_est > 0], collapse = ",")),
+               by = geo]
+fl_year <- fl13[, .(countries_prov = sum(n_prov > 0), countries_est = sum(n_est > 0)), by = time][order(time)]
+print(fl_year)
+
+si <- sessionInfo()
+ver13 <- rbind(data.table(item = "R", version = R.version.string),
+               data.table(item = c("data.table", "openxlsx", "ggplot2", "eurostat"),
+                          version = vapply(c("data.table", "openxlsx", "ggplot2", "eurostat"), function(p)
+                            tryCatch(as.character(packageVersion(p)), error = function(e) NA_character_), character(1))),
+               data.table(item = c("platform", "random seed (permutations)"), version = c(si$platform, "20261206")))
+print(ver13)
+
+readme13 <- data.table(sheet = c("jackknife_runs", "jackknife_summary", "annual_private_share", "F_by_function",
+                                 "leave_one_function", "lofo_summary", "flags_country", "flags_year", "versions"),
+  content = c("Each year dropped in turn: H, FS (pp, one-payer scale for two payers), kappa, rule",
+              "Range over the ten runs and number of runs in which the main rule holds",
+              "Annual private (two payers) or out-of-pocket (three payers) share and weight by function",
+              "Share of F contributed by each function (main design)",
+              "Main rule with one function dropped (shares among the other three)",
+              "Counts per dropped function", "Years with provisional / estimated flags per country",
+              "Number of countries with provisional / estimated flags per year", "R and package versions, seed"))
+wb13 <- createWorkbook()
+sh13 <- list(README = readme13, jackknife_runs = jk13, jackknife_summary = jk_sum, annual_private_share = ann13,
+             F_by_function = fc13, leave_one_function = lofo13, lofo_summary = lofo_sum,
+             flags_country = fl_sum, flags_year = fl_year, versions = ver13)
+for (s in names(sh13)) { addWorksheet(wb13, s); writeData(wb13, s, sh13[[s]]) }
+saveWorkbook(wb13, file.path(out_dir, "step11_leave_one_out.xlsx"), overwrite = TRUE)
+
+# ---------------------------------------------------------------------
+# Step 12  Noise calibration with independent noise (Online Resource 7)
+# ---------------------------------------------------------------------
+set.seed(20261206)
+a15 <- "Z1_amalgamation"
+
+sim_inputs <- function(P) {
+  R <- lapply(P, within_share); k <- nrow(R[[1]])
+  if (k != 2) stop("Noise calibration expects the two-payer table (public, private)")
+  rp <- do.call(rbind, lapply(R, function(r) r[k, ]))
+  sdv <- apply(rp, 2, function(x) sd(diff(x)) / sqrt(2))
+  sdv[!is.finite(sdv) | sdv <= 0] <- 1e-4
+  list(mu = colMeans(rp), sdv = sdv, W = lapply(P, colSums), rn = rownames(P[[1]]), cn = colnames(P[[1]]))
+}
+sim_panel_A <- function(S) {
+  lapply(S$W, function(w) {
+    r <- pmin(pmax(S$mu + rnorm(length(S$mu), 0, S$sdv), 1e-4), 1 - 1e-4)
+    M <- rbind(1 - r, r) * rep(w, each = 2); dimnames(M) <- list(S$rn, S$cn); M
+  })
+}
+sim_panel_B <- function(S) {
+  out <- vector("list", length(S$W)); names(out) <- names(S$W)
+  for (t in seq_along(S$W)) {
+    M <- matrix(0, 2, length(S$mu), dimnames = list(S$rn, S$cn))
+    for (j in seq_along(S$mu)) {
+      r <- min(max(S$mu[j] + rnorm(1, 0, S$sdv[j]), 1e-4), 1 - 1e-4)
+      M[1, j] <- (1 - r) * S$W[[t]][j]; M[2, j] <- r * S$W[[t]][j]
+    }
+    out[[t]] <- M
+  }
+  out
+}
+sim_panel <- function(S) tryCatch(sim_panel_A(S), error = function(e) sim_panel_B(S))
+
+one_sim <- function(P, g) {
+  nz <- noise_of(P); ch <- ch_main(P, win_main$a, win_main$b); x <- hc_a(ch$D, ch$w)
+  cl <- classify_P(P, bset_of(g), nz = nz)
+  c(ratio_T = (x[["het"]] + x[["com"]]) / nz$tot, ratio_F = x[["het"]] / nz$het,
+    H = Hr(x[["het"]], x[["com"]]), valid = cl$valid, E1 = cl$E1, rule = cl$headline)
+}
+
+sim15 <- rbindlist(lapply(geos1, function(g) {
+  P <- P_of(a15, g); S <- sim_inputs(P)
+  m <- t(vapply(seq_len(n_perm), function(i) one_sim(sim_panel(S), g), numeric(6)))
+  data.table(geo = g, rep = seq_len(n_perm), m)
+}))
+cal15 <- sim15[, .(ratio_T_median = median(ratio_T), ratio_F_median = median(ratio_F),
+                   ratio_T_p95 = quantile(ratio_T, 0.95), ratio_F_p95 = quantile(ratio_F, 0.95),
+                   share_T_above_2 = mean(valid == 1), share_function_specific_main = mean(E1 == 1),
+                   share_main_rule = mean(rule == 1)), by = geo]
+obs15 <- rbindlist(lapply(geos1, function(g) {
+  P <- P_of(a15, g); nz <- noise_of(P); ch <- ch_main(P, win_main$a, win_main$b); x <- hc_a(ch$D, ch$w)
+  data.table(geo = g, obs_ratio_T = (x[["het"]] + x[["com"]]) / nz$tot, obs_ratio_F = x[["het"]] / nz$het)
+}))
+cal15 <- merge(cal15, obs15, by = "geo")
+cal15[, obs_above_noise_p95 := obs_ratio_F >= ratio_F_p95]
+sum15 <- data.table(
+  item = c("countries", "replications per country", "median ratio T (all panels)", "median ratio F (all panels)",
+           "95th percentile ratio T (all panels)", "95th percentile ratio F (all panels)",
+           "share of panels with T >= 2 x median annual T", "share of panels classified function-specific (main design)",
+           "share of panels meeting the main rule", "max share meeting the main rule (one country)",
+           "single function, normal noise: E[long-run sq.] / median annual sq. (theory)"),
+  value = c(length(geos1), n_perm, median(sim15$ratio_T), median(sim15$ratio_F),
+            quantile(sim15$ratio_T, 0.95), quantile(sim15$ratio_F, 0.95),
+            mean(sim15$valid == 1), mean(sim15$E1 == 1), mean(sim15$rule == 1), max(cal15$share_main_rule),
+            (2 / 3) / (2 * qchisq(0.5, 1))))
+print(sum15); print(cal15[order(-share_main_rule)])
+
+c25 <- tryCatch(cell_all[time == 2025 & icha11_hf %in% s1_hf & icha11_hc %in% s1_hc & !is.na(values),
+                         .(n_cells = .N), by = geo], error = function(e) NULL)
+if (is.null(c25)) c25 <- cell_all[as.integer(as.character(time)) == 2025L & icha11_hf %in% s1_hf &
+                                  icha11_hc %in% s1_hc & !is.na(values), .(n_cells = .N), by = geo]
+c25[, complete := n_cells == length(s1_hf) * length(s1_hc)]
+print(c25[complete == TRUE])
+
+readme15 <- data.table(sheet = c("summary", "by_country", "complete_2025"),
+  content = c("Pure-noise calibration of the noise rule (999 panels per country, two-payer table)",
+              "Per country: ratios of long-run to median annual T and F under pure noise (median, 95th percentile), share of noise panels classified, observed ratios",
+              "Countries reporting the 3 x 4 table in 2025 (number of non-missing cells)"))
+wb15 <- createWorkbook()
+sh15 <- list(README = readme15, summary = sum15, by_country = cal15, complete_2025 = c25)
+for (s in names(sh15)) { addWorksheet(wb15, s); writeData(wb15, s, sh15[[s]]) }
+saveWorkbook(wb15, file.path(out_dir, "step12_noise_independent.xlsx"), overwrite = TRUE)
+
+# ---------------------------------------------------------------------
+# Step 13  Noise calibration with dependent noise (Online Resource 7)
+# ---------------------------------------------------------------------
+set.seed(20261206)
+a16 <- "Z1_amalgamation"
+models16 <- data.table(model = c("iid", "ar05", "ar08", "cor05", "ar05_cor05"),
+                       rho_t = c(0, 0.5, 0.8, 0, 0.5), rho_f = c(0, 0, 0, 0.5, 0.5))
+
+inp16 <- function(P) {
+  R <- lapply(P, within_share); k <- nrow(R[[1]])
+  if (k != 2) stop("Noise calibration expects the two-payer table (public, private)")
+  rp <- do.call(rbind, lapply(R, function(r) r[k, ]))
+  sdv <- apply(rp, 2, function(x) sd(diff(x)) / sqrt(2))
+  sdv[!is.finite(sdv) | sdv <= 0] <- 1e-4
+  list(mu = colMeans(rp), sdv = sdv, W = lapply(P, colSums), rn = rownames(P[[1]]), cn = colnames(P[[1]]))
+}
+ar_A <- function(n, rho) {
+  u <- rnorm(n); e <- c(u[1], sqrt(1 - rho^2) * u[-1])
+  as.numeric(stats::filter(e, rho, method = "recursive"))
+}
+ar_B <- function(n, rho) {
+  x <- numeric(n); x[1] <- rnorm(1)
+  if (n > 1) for (t in 2:n) x[t] <- rho * x[t - 1] + sqrt(1 - rho^2) * rnorm(1)
+  x
+}
+ar1 <- function(n, rho) tryCatch(ar_A(n, rho), error = function(e) ar_B(n, rho))
+noise16 <- function(nT, J, rho_t, rho_f) {
+  f <- ar1(nT, rho_t)
+  E <- vapply(seq_len(J), function(j) ar1(nT, rho_t), numeric(nT))
+  if (nT == 1) E <- matrix(E, 1)
+  sqrt(rho_f) * f + sqrt(1 - rho_f) * E
+}
+panel16 <- function(S, rho_t, rho_f) {
+  nT <- length(S$W); J <- length(S$mu)
+  E <- sweep(noise16(nT, J, rho_t, rho_f), 2, S$sdv, "*")
+  Rr <- sweep(E, 2, S$mu, "+"); clip <- mean(Rr < 1e-4 | Rr > 1 - 1e-4)
+  Rr <- pmin(pmax(Rr, 1e-4), 1 - 1e-4)
+  P <- lapply(seq_len(nT), function(t) {
+    M <- rbind(1 - Rr[t, ], Rr[t, ]) * rep(S$W[[t]], each = 2); dimnames(M) <- list(S$rn, S$cn); M
+  })
+  names(P) <- names(S$W)
+  list(P = P, clip = clip)
+}
+sim16 <- function(P, g) {
+  nz <- noise_of(P); ch <- ch_main(P, win_main$a, win_main$b); x <- hc_a(ch$D, ch$w)
+  cl <- classify_P(P, bset_of(g), nz = nz)
+  c(ratio_T = (x[["het"]] + x[["com"]]) / nz$tot, ratio_F = x[["het"]] / nz$het,
+    valid = cl$valid, E1 = cl$E1, rule = cl$headline)
+}
+
+res16 <- rbindlist(lapply(seq_len(nrow(models16)), function(m) {
+  md <- models16[m]; message("Model: ", md$model)
+  rbindlist(lapply(geos1, function(g) {
+    S <- inp16(P_of(a16, g))
+    out <- t(vapply(seq_len(n_perm), function(i) {
+      sp <- panel16(S, md$rho_t, md$rho_f)
+      c(sim16(sp$P, g), clip = sp$clip)
+    }, numeric(6)))
+    data.table(model = md$model, geo = g, rep = seq_len(n_perm), out)
+  }))
+}))
+cty16 <- res16[, .(ratio_T_median = median(ratio_T), ratio_F_p95 = quantile(ratio_F, 0.95),
+                   share_T_above_2 = mean(valid == 1), share_function_specific_main = mean(E1 == 1),
+                   share_main_rule = mean(rule == 1), share_clipped_cells = mean(clip)), by = .(model, geo)]
+sum16 <- res16[, .(ratio_T_median = median(ratio_T), ratio_F_median = median(ratio_F),
+                   ratio_T_p95 = quantile(ratio_T, 0.95), ratio_F_p95 = quantile(ratio_F, 0.95),
+                   share_T_above_2 = mean(valid == 1), share_function_specific_main = mean(E1 == 1),
+                   share_main_rule = mean(rule == 1), share_clipped_cells = mean(clip)), by = model]
+sum16 <- merge(sum16, cty16[, .(max_country_main_rule = max(share_main_rule),
+                                country_of_max = geo[which.max(share_main_rule)],
+                                expected_noise_countries_of_25 = sum(share_main_rule)), by = model], by = "model")
+sum16 <- merge(models16, sum16, by = "model")[match(models16$model, model)]
+print(sum16)
+
+readme16 <- data.table(sheet = c("summary", "by_country"),
+  content = c("Pure-noise panels with independent, AR(1) and cross-function correlated noise (999 per country and model, two-payer table): ratios, false classification shares, expected number of noise-only classified countries out of 25, share of simulated cells kept inside (0, 1)",
+              "Same measures per model and country"))
+wb16 <- createWorkbook()
+sh16 <- list(README = readme16, summary = sum16, by_country = cty16)
+for (s in names(sh16)) { addWorksheet(wb16, s); writeData(wb16, s, sh16[[s]]) }
+saveWorkbook(wb16, file.path(out_dir, "step13_noise_dependent.xlsx"), overwrite = TRUE)
+
+# ---------------------------------------------------------------------
+# Step 14  Persistence estimated from the data (Online Resource 7)
+# ---------------------------------------------------------------------
+set.seed(20261206)
+a17 <- "Z1_amalgamation"
+
+priv_series <- function(P) {
+  R <- lapply(P, within_share); k <- nrow(R[[1]])
+  do.call(rbind, lapply(R, function(r) r[k, ]))
+}
+rho_A <- function(y) {
+  n <- length(y); if (n < 5 || sd(y) == 0) return(NA_real_)
+  e <- resid(lm(y ~ seq_len(n))); if (sum(e^2) == 0) return(NA_real_)
+  sum(e[-1] * e[-n]) / sum(e^2)
+}
+rho_B <- function(y) {
+  n <- length(y)
+  f <- tryCatch(arima(y, order = c(1, 0, 0), xreg = seq_len(n), method = "ML"), error = function(e) NULL)
+  if (is.null(f)) NA_real_ else unname(coef(f)[["ar1"]])
+}
+rho_corr <- function(r, n) (n * r + 1) / (n - 3)
+rho17 <- rbindlist(lapply(geos1, function(g) {
+  Y <- priv_series(P_of(a17, g)); n <- nrow(Y)
+  rbindlist(lapply(colnames(Y), function(j) {
+    ra <- rho_A(Y[, j]); rb <- rho_B(Y[, j])
+    data.table(geo = g, hc = j, n_years = n, rho_resid = ra, rho_arima = rb,
+               rho_corrected = rho_corr(ra, n))
+  }))
+}))
+rcty17 <- rho17[, .(rho_resid_median = median(rho_resid, na.rm = TRUE),
+                    rho_arima_median = median(rho_arima, na.rm = TRUE),
+                    rho_corrected_median = median(rho_corrected, na.rm = TRUE)), by = geo]
+rcty17[, rho_used := pmin(pmax(fifelse(is.finite(rho_corrected_median), rho_corrected_median, 0), 0), 0.95)]
+print(rcty17)
+
+inp17 <- function(P) {
+  rp <- priv_series(P)
+  sdv <- apply(rp, 2, function(x) sd(diff(x)) / sqrt(2)); sdv[!is.finite(sdv) | sdv <= 0] <- 1e-4
+  list(mu = colMeans(rp), sdv = sdv, W = lapply(P, colSums), rn = rownames(P[[1]]), cn = colnames(P[[1]]))
+}
+ar17_A <- function(n, rho) {
+  u <- rnorm(n); e <- c(u[1], sqrt(1 - rho^2) * u[-1])
+  as.numeric(stats::filter(e, rho, method = "recursive"))
+}
+ar17_B <- function(n, rho) {
+  x <- numeric(n); x[1] <- rnorm(1)
+  if (n > 1) for (t in 2:n) x[t] <- rho * x[t - 1] + sqrt(1 - rho^2) * rnorm(1)
+  x
+}
+ar17 <- function(n, rho) tryCatch(ar17_A(n, rho), error = function(e) ar17_B(n, rho))
+panel17 <- function(S, rho) {
+  nT <- length(S$W); J <- length(S$mu)
+  E <- vapply(seq_len(J), function(j) ar17(nT, rho), numeric(nT))
+  Rr <- pmin(pmax(sweep(sweep(E, 2, S$sdv, "*"), 2, S$mu, "+"), 1e-4), 1 - 1e-4)
+  P <- lapply(seq_len(nT), function(t) {
+    M <- rbind(1 - Rr[t, ], Rr[t, ]) * rep(S$W[[t]], each = 2); dimnames(M) <- list(S$rn, S$cn); M
+  })
+  names(P) <- names(S$W); P
+}
+kap17 <- function(ch) {
+  r <- ch$D[nrow(ch$D), ]; g <- sum(ch$w * abs(r)); if (g <= 0) return(NA_real_)
+  1 - abs(sum(ch$w * r)) / g
+}
+one17 <- function(P, g) {
+  nz <- noise_of(P); ch <- ch_main(P, win_main$a, win_main$b); x <- hc_a(ch$D, ch$w)
+  cl <- classify_P(P, bset_of(g), nz = nz)
+  c(ratio_F = x[["het"]] / nz$het, E1 = cl$E1, rule = cl$headline, kappa = kap17(ch))
+}
+
+mods17 <- c("iid", "own_rho")
+res17 <- rbindlist(lapply(mods17, function(m) {
+  message("Model: ", m)
+  rbindlist(lapply(geos1, function(g) {
+    S <- inp17(P_of(a17, g)); rho <- if (m == "iid") 0 else rcty17[geo == g, rho_used]
+    out <- t(vapply(seq_len(n_perm), function(i) one17(panel17(S, rho), g), numeric(4)))
+    data.table(model = m, geo = g, rho = rho, rep = seq_len(n_perm), out)
+  }))
+}))
+obs17 <- rbindlist(lapply(geos1, function(g) {
+  P <- P_of(a17, g); nz <- noise_of(P); ch <- ch_main(P, win_main$a, win_main$b); x <- hc_a(ch$D, ch$w)
+  data.table(geo = g, obs_ratio_F = x[["het"]] / nz$het, obs_kappa = kap17(ch))
+}))
+cty17 <- res17[, .(rho = rho[1], share_main_rule = mean(rule == 1, na.rm = TRUE),
+                   ratio_F_p95 = quantile(ratio_F, 0.95, na.rm = TRUE),
+                   kappa_median = median(kappa, na.rm = TRUE), share_kappa_ge_05 = mean(kappa >= 0.5, na.rm = TRUE),
+                   kappa_p95 = quantile(kappa, 0.95, na.rm = TRUE)), by = .(model, geo)]
+cty17 <- merge(cty17, obs17, by = "geo")
+cty17[, obs_F_above_p95 := obs_ratio_F > ratio_F_p95]
+sum17 <- cty17[, .(countries = .N, median_rho = median(rho), share_main_rule = mean(share_main_rule),
+                   expected_noise_countries_of_25 = sum(share_main_rule),
+                   kappa_median = median(kappa_median), share_kappa_ge_05 = mean(share_kappa_ge_05)), by = model]
+kcond17 <- res17[E1 == 1, .(panels_function_specific = .N,
+                            share_kappa_ge_05 = mean(kappa >= 0.5, na.rm = TRUE)), by = model]
+print(sum17); print(kcond17)
+print(cty17[model == "own_rho", .(geo, rho, share_main_rule, ratio_F_p95, obs_ratio_F, obs_F_above_p95)][order(-share_main_rule)])
+
+mt17 <- tryCatch({
+  P <- P_of(a17, "MT")
+  vA <- P[setdiff(names(P), c("2023", "2024"))]
+  vB <- P[setdiff(names(P), c("2020", "2021", "2023", "2024"))]
+  WA <- modifyList(win_main, list(b = 2022L, b2 = 2022L, b3 = 2021:2022))
+  WB <- modifyList(win_main, list(b = 2022L, b2 = 2022L, b3 = 2022L))
+  rbind(cbind(variant = "A_end_2022", classify_P(vA, bset_of("MT"), W = WA)),
+        cbind(variant = "B_no_provisional", classify_P(vB, bset_of("MT"), W = WB)), fill = TRUE)
+}, error = function(e) data.table(variant = "failed", message = conditionMessage(e)))
+print(mt17)
+
+readme17 <- data.table(sheet = c("rho_by_cell", "rho_by_country", "summary", "kappa_in_rule_panels", "by_country", "malta"),
+  content = c("AR(1) coefficient of each private-share series around a linear trend, 2015-2024 (raw, arima, corrected)",
+              "Country medians; rho_used = corrected median kept in [0, 0.95]",
+              "Noise panels with independent noise and with each country's own rho: false classification and kappa",
+              "Kappa among noise panels that are classified function-specific in the main design",
+              "Per country: rho, false classification share, 95th percentile of F ratio, observed F ratio, kappa under noise and observed",
+              "Malta classified without provisional years (A: end window 2022; B: 2020, 2021, 2023, 2024 dropped)"))
+wb17 <- createWorkbook()
+sh17 <- list(README = readme17, rho_by_cell = rho17, rho_by_country = rcty17, summary = sum17,
+             kappa_in_rule_panels = kcond17, by_country = cty17, malta = mt17)
+for (s in names(sh17)) { addWorksheet(wb17, s); writeData(wb17, s, sh17[[s]]) }
+saveWorkbook(wb17, file.path(out_dir, "step14_persistence.xlsx"), overwrite = TRUE)
